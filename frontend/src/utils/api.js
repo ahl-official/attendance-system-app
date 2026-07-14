@@ -44,7 +44,7 @@ export const api = {
   // Employees
   getEmployees: (params = {}) => {
     const q = new URLSearchParams(params).toString()
-    return request('GET', `/employees/${q ? '?' + q : ''}`)
+    return request('GET', q ? `/employees/?${q}` : '/employees/')
   },
   getEmployee: (id) => request('GET', `/employees/${id}`),
   createEmployee: (data) => request('POST', '/employees/', data),
@@ -71,6 +71,12 @@ export const api = {
   // Settings
   getCompanySettings: () => request('GET', '/settings/company'),
   updateCompanySettings: (data) => request('PUT', '/settings/company', data),
+  getDetectedIp: () => request('GET', '/settings/detected-ip'),
+  getHealth: () => request('GET', '/health'),
+  getScannerIdMap: () => request('GET', '/settings/scanner-map'),
+  getScannerStatus: () => request('GET', '/settings/scanner-status'),
+  updateScannerIdMap: (mapping) => request('PUT', '/settings/scanner-map', { mapping }),
+  importScannerCsvAdmin: (csv_text) => request('POST', '/attendance/scanner/csv/admin', { branch: 'Salon', csv_text }),
   getMyBranchSettings: () => request('GET', '/settings/branch/me'),
   getBranchSettings: (name) => request('GET', `/settings/branch/${encodeURIComponent(name)}`),
   getSettingsBranches: () => request('GET', '/settings/branches'),
@@ -104,4 +110,20 @@ export const api = {
     window.open(`${BASE}/reports/download/${id}?token=${token}`, '_blank')
   },
   deleteReport: (id) => request('DELETE', `/reports/${id}`),
+
+  // Payroll
+  getPayrollSettings: () => request('GET', '/payroll/settings'),
+  updatePayrollSettings: (data) => request('PUT', '/payroll/settings', data),
+  getMonthlyPayroll: (year, month, params = {}) => {
+    const q = new URLSearchParams({ year, month, ...params }).toString()
+    return request('GET', `/payroll/monthly?${q}`)
+  },
+  getEmployeePayroll: (empId, year, month) =>
+    request('GET', `/payroll/employee/${empId}?year=${year}&month=${month}`),
+  setEmployeeSalary: (empId, data) => {
+    const body = typeof data === 'number' ? { monthly_salary: data } : data
+    return request('PUT', `/payroll/employee/${empId}/salary`, body)
+  },
+  applyBalanceOt: (empId, year, month) =>
+    request('POST', `/payroll/employee/${empId}/apply-balance-ot`, { year, month }),
 }

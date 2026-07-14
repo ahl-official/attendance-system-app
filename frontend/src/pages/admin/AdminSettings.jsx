@@ -65,6 +65,7 @@ function GeofenceSettings() {
   const [form, setForm] = useState({ office_lat: '', office_lng: '', radius_meters: 100, wifi_ip: '', wifi_lock_enabled: 0 })
   const [loading, setLoading] = useState(false)
   const [locating, setLocating] = useState(false)
+  const [detectingIp, setDetectingIp] = useState(false)
 
   useEffect(() => {
     api.getCompanySettings().then(d => setForm({
@@ -75,6 +76,22 @@ function GeofenceSettings() {
       wifi_lock_enabled: d.wifi_lock_enabled || 0
     })).catch(() => {})
   }, [])
+
+  const useDetectedIp = async () => {
+    setDetectingIp(true)
+    try {
+      const { ip } = await api.getDetectedIp()
+      if (!ip) {
+        toast('Could not detect your public IP', 'error')
+        return
+      }
+      setForm(p => ({ ...p, wifi_ip: ip, wifi_lock_enabled: 1 }))
+      toast(`Office IP set to ${ip}`, 'success')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+    setDetectingIp(false)
+  }
 
   const useMyLocation = () => {
     if (!navigator.geolocation) {
@@ -155,8 +172,26 @@ function GeofenceSettings() {
       </div>
       {!!form.wifi_lock_enabled && (
         <div className="input-group">
-          <label className="input-label">Office WiFi IP</label>
-          <input className="input-field" value={form.wifi_ip} onChange={e => setForm(p => ({ ...p, wifi_ip: e.target.value }))} placeholder="192.168.1.1" />
+          <label className="input-label">Office public IP or DDNS hostname</label>
+          <input
+            className="input-field"
+            value={form.wifi_ip}
+            onChange={e => setForm(p => ({ ...p, wifi_ip: e.target.value }))}
+            placeholder="203.0.113.5 or office.ddns.net"
+          />
+          <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}>
+            Static IP: enter the fixed public IP from your ISP. Dynamic IP: use a DDNS hostname (No-IP, DuckDNS) — it resolves automatically on each punch.
+            Multiple IPs: separate with commas.
+          </p>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={useDetectedIp}
+            disabled={detectingIp}
+            style={{ width: '100%', marginTop: 10 }}
+          >
+            {detectingIp ? 'Detecting IP...' : 'Use my current public IP (at office WiFi)'}
+          </button>
         </div>
       )}
       <button className="btn btn-primary" onClick={save} disabled={loading}>
@@ -437,6 +472,47 @@ function BranchRulesManager() {
                     ))}
                   </div>
                 </div>
+                <div className="divider" style={{ margin: '12px 0' }} />
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                  <div>
+                    <p style={{ fontSize: 13, fontWeight: 500 }}>WiFi IP lock</p>
+                    <p style={{ fontSize: 11, color: 'var(--text-secondary)' }}>Only punch from office network</p>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={!!form.wifi_lock_enabled}
+                      onChange={e => setForms(p => ({ ...p, [b.id]: { ...p[b.id], wifi_lock_enabled: e.target.checked ? 1 : 0 } }))}
+                    />
+                    <span className="slider" />
+                  </label>
+                </div>
+                {!!form.wifi_lock_enabled && (
+                  <div className="input-group">
+                    <label className="input-label">Public IP or DDNS hostname</label>
+                    <input
+                      className="input-field"
+                      value={form.wifi_ip}
+                      onChange={e => setForms(p => ({ ...p, [b.id]: { ...p[b.id], wifi_ip: e.target.value } }))}
+                      placeholder="203.0.113.5 or salon.ddns.net"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ width: '100%', marginTop: 8 }}
+                      onClick={async () => {
+                        try {
+                          const { ip } = await api.getDetectedIp()
+                          if (!ip) { toast('Could not detect IP', 'error'); return }
+                          setForms(p => ({ ...p, [b.id]: { ...p[b.id], wifi_ip: ip, wifi_lock_enabled: 1 } }))
+                          toast(`IP ${ip} set for ${b.name}`, 'success')
+                        } catch (e) { toast(e.message, 'error') }
+                      }}
+                    >
+                      Use my current public IP
+                    </button>
+                  </div>
+                )}
                 <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
                   <button className="btn btn-primary" style={{ flex: 1 }} onClick={() => save(b.id)} disabled={loading[b.id]}>
                     {loading[b.id] ? 'Saving...' : 'Save Rules'}
@@ -523,7 +599,7 @@ function EmployeeManager() {
   const [branches, setBranches] = useState([])
   const [departments, setDepartments] = useState([])
   const [showForm, setShowForm] = useState(false)
-  const [form, setForm] = useState({ name: '', phone: '', designation: '', role: 'employee', department: '', branch: '' })
+  const [form, setForm] = useState({ name: '', phone: '', designation: '', role: 'employee', department: '', branch: '', monthly_salary: '' })
   const [loading, setLoading] = useState(false)
   const [search, setSearch] = useState('')
 
@@ -539,9 +615,14 @@ function EmployeeManager() {
     if (!form.name || !form.phone) { toast('Name and phone are required', 'error'); return }
     setLoading(true)
     try {
-      const emp = await api.createEmployee({ ...form, department: form.department || null, branch: form.branch || null })
+      const emp = await api.createEmployee({
+        ...form,
+        department: form.department || null,
+        branch: form.branch || null,
+        monthly_salary: form.monthly_salary ? parseFloat(form.monthly_salary) : null,
+      })
       setEmployees(prev => [...prev, emp])
-      setForm({ name: '', phone: '', designation: '', role: 'employee', department: '', branch: '' })
+      setForm({ name: '', phone: '', designation: '', role: 'employee', department: '', branch: '', monthly_salary: '' })
       setShowForm(false)
       toast('Employee added', 'success')
     } catch (e) { toast(e.message, 'error') }
@@ -579,6 +660,7 @@ function EmployeeManager() {
             { key: 'name', label: 'Full Name', type: 'text', placeholder: 'Employee Name' },
             { key: 'phone', label: 'Mobile Number', type: 'tel', placeholder: '10-digit number' },
             { key: 'designation', label: 'Designation', type: 'text', placeholder: 'e.g. Software Engineer' },
+            { key: 'monthly_salary', label: 'Monthly Salary (₹)', type: 'number', placeholder: 'e.g. 25000' },
           ].map(f => (
             <div className="input-group" key={f.key}>
               <label className="input-label">{f.label}</label>
@@ -624,6 +706,7 @@ function EmployeeManager() {
               <p style={{ fontSize: 14, fontWeight: 600 }}>{emp.name}</p>
               <p style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
                 {emp.phone} · {emp.role === 'admin' ? <span style={{ color: 'var(--accent)' }}>Admin</span> : 'Employee'}
+                {emp.monthly_salary ? ` · ₹${Number(emp.monthly_salary).toLocaleString('en-IN')}/mo` : ''}
               </p>
             </div>
             <button onClick={() => handleDelete(emp.id)} style={{ color: 'var(--accent-red)', padding: 6, flexShrink: 0 }}>
@@ -700,6 +783,125 @@ function NotesManager() {
   )
 }
 
+function ScannerAutomation() {
+  const [status, setStatus] = useState(null)
+  const [loading, setLoading] = useState(true)
+
+  const load = () => {
+    setLoading(true)
+    api.getScannerStatus()
+      .then(setStatus)
+      .catch(() => setStatus(null))
+      .finally(() => setLoading(false))
+  }
+
+  useEffect(() => { load() }, [])
+
+  if (loading) {
+    return <div style={{ paddingTop: 16, textAlign: 'center' }}><div className="spinner" style={{ margin: '0 auto' }} /></div>
+  }
+
+  if (!status) {
+    return <p style={{ paddingTop: 16, fontSize: 13, color: 'var(--text-secondary)' }}>Could not load scanner status.</p>
+  }
+
+  const active = Boolean(status.last_sync || status.last_device_event)
+  const lastEvent = status.last_device_event
+
+  return (
+    <div style={{ paddingTop: 16 }}>
+      <div style={{
+        padding: 12,
+        borderRadius: 10,
+        marginBottom: 12,
+        background: active ? 'rgba(0,200,150,0.1)' : 'rgba(255,180,0,0.08)',
+        border: `1px solid ${active ? 'var(--accent)' : '#e6a800'}`,
+      }}>
+        <p style={{ fontWeight: 600, fontSize: 14 }}>
+          {active ? 'Scanner automation active' : 'Waiting for first scan from device'}
+        </p>
+        <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>
+          Face scans go directly to Google Sheet — no manual CSV upload needed.
+        </p>
+      </div>
+
+      <p style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>One-time device setup (AiFace → COMM → Cloud Server):</p>
+      <ul style={{ fontSize: 13, paddingLeft: 18, marginBottom: 12, color: 'var(--text-secondary)' }}>
+        <li>Server: <strong>{status.device_server}</strong></li>
+        <li>Port: <strong>{status.device_port}</strong></li>
+        <li>Path: <strong>{status.device_path}</strong> (default)</li>
+      </ul>
+
+      <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
+        <p>Mapped employees: <strong>{status.mapped_employees}</strong></p>
+        {status.last_sync && <p>Last punch synced: {new Date(status.last_sync).toLocaleString('en-IN')}</p>}
+        {lastEvent && (
+          <p>Last device contact: {lastEvent.detail} ({new Date(lastEvent.at).toLocaleString('en-IN')})</p>
+        )}
+        {status.last_error && (
+          <p style={{ color: 'var(--accent-red)', marginTop: 6 }}>
+            Recent issue: {typeof status.last_error === 'string' ? status.last_error : JSON.stringify(status.last_error)}
+          </p>
+        )}
+      </div>
+
+      <button type="button" className="btn btn-secondary" style={{ width: '100%' }} onClick={load}>
+        Refresh status
+      </button>
+    </div>
+  )
+}
+
+function DataConnection() {
+  const [health, setHealth] = useState(null)
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    api.getHealth()
+      .then(setHealth)
+      .catch(() => setHealth({ status: 'error' }))
+      .finally(() => setLoading(false))
+  }, [])
+
+  if (loading) {
+    return <div style={{ paddingTop: 16, textAlign: 'center' }}><div className="spinner" style={{ margin: '0 auto' }} /></div>
+  }
+
+  const connected = health?.status === 'ok'
+  const sheetUrl = health?.spreadsheet_url
+
+  return (
+    <div style={{ paddingTop: 16 }}>
+      <div style={{
+        padding: 12,
+        borderRadius: 10,
+        marginBottom: 12,
+        background: connected ? 'rgba(0,200,150,0.1)' : 'rgba(255,68,68,0.08)',
+        border: `1px solid ${connected ? 'var(--accent)' : 'var(--accent-red)'}`,
+      }}>
+        <p style={{ fontWeight: 600, fontSize: 14, color: connected ? 'var(--accent)' : 'var(--accent-red)' }}>
+          {connected ? 'Connected to Google Sheet' : 'Not connected to Google Sheet'}
+        </p>
+        <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>
+          {connected
+            ? 'All attendance, employees, and settings are saved directly to your spreadsheet.'
+            : (health?.setup_hint || health?.connection_error || 'Configure Apps Script on Vercel.')}
+        </p>
+      </div>
+      {sheetUrl && (
+        <a href={sheetUrl} target="_blank" rel="noopener noreferrer" className="btn btn-secondary" style={{ display: 'block', textAlign: 'center', textDecoration: 'none' }}>
+          Open Salary Box Google Sheet
+        </a>
+      )}
+      {health?.spreadsheet_title && (
+        <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 10 }}>
+          Sheet: {health.spreadsheet_title} · Type: {health.type}
+        </p>
+      )}
+    </div>
+  )
+}
+
 export default function AdminSettings() {
   const { logout } = useAuth()
   const [showLogout, setShowLogout] = useState(false)
@@ -709,6 +911,14 @@ export default function AdminSettings() {
       <div className="page-header">
         <h1 className="page-title">Settings</h1>
       </div>
+
+      <Section title="Google Sheet Data" defaultOpen>
+        <DataConnection />
+      </Section>
+
+      <Section title="Salon Face Scanner (Automatic)" defaultOpen>
+        <ScannerAutomation />
+      </Section>
 
       <Section title="Company Settings" defaultOpen>
         <CompanySettings />

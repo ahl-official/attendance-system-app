@@ -8,6 +8,9 @@ frontend/.env.local
 .env
 .env.local
 .env.*.local
+bridge/aiface_web_sheets/.env
+bridge/aiface_web_sheets/*.db
+bridge/aiface_web_api_ref/
 
 # Python
 backend/.venv/

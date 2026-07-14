@@ -1,11 +1,12 @@
-from fastapi import APIRouter, HTTPException, Depends, Request
+from fastapi import APIRouter, HTTPException, Depends, Request, Header
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, List
 import math
+import os
 from datetime import datetime
 from models.sheets import AttendanceSheet, SettingsSheet, EmployeeSheet, BranchSheet, HolidaySheet
 from utils.holiday_utils import holiday_on_date
-from utils.datetime_utils import now_iso, parse_timestamp
+from utils.datetime_utils import now_iso, parse_timestamp, local_date_from_timestamp
 from utils.shift_utils import shift_duration_hours, overtime_hours, regular_hours, is_week_off
 from utils.branch_settings import effective_settings
 from utils.late_policy import (
@@ -15,8 +16,16 @@ from utils.late_policy import (
     get_late_policy,
 )
 from utils.auth import get_current_user, require_admin
+from utils.client_ip import get_client_ip
+from utils.wifi_lock import is_office_ip_allowed, wifi_lock_error
+from utils.attendance_mode import get_attendance_mode
+from utils.scanner_auth import verify_scanner_request
+from utils.scanner_employee import resolve_scanner_employee
+from utils.map_raw_attendance import map_pending_raw_to_attendance
 
 router = APIRouter()
+
+SCANNER_DEDUP_SECONDS = 60
 
 def haversine(lat1, lon1, lat2, lon2):
     R = 6371000
@@ -28,7 +37,86 @@ def haversine(lat1, lon1, lat2, lon2):
 
 def _employee_settings(emp: dict, global_settings: dict) -> dict:
     branch = BranchSheet.get_by_name(emp.get("branch", "")) if emp.get("branch") else None
-    return effective_settings(global_settings, branch)
+    merged = effective_settings(global_settings, branch)
+    merged["branch_name"] = emp.get("branch", "")
+    merged["attendance_mode"] = get_attendance_mode(merged)
+    return merged
+
+def _late_payload_for_punch_in(emp_id: int, timestamp: str, settings: dict) -> dict:
+    punch_dt = parse_timestamp(timestamp, settings)
+    month_punches = AttendanceSheet.for_employee_month(emp_id, punch_dt.year, punch_dt.month)
+    late_info = evaluate_punch_in_late(timestamp, settings)
+    summary = build_monthly_late_summary(month_punches, settings, punch_dt.year, punch_dt.month)
+    day_detail = summary["days"].get(punch_dt.date().isoformat(), {})
+    return {
+        **late_info,
+        "half_day_deduction": day_detail.get("half_day_deduction", False),
+        "forgiven": day_detail.get("forgiven", False),
+        "late_day_number": day_detail.get("late_day_number"),
+        "message": late_message_for_punch(timestamp, settings, month_punches, punch_dt.year, punch_dt.month),
+    }
+
+def _validate_punch_sequence(emp_id: int, punch_type: str) -> None:
+    today_punches = AttendanceSheet.for_employee_today(emp_id)
+    ins = [p for p in today_punches if p["punch_type"] == "in"]
+    outs = [p for p in today_punches if p["punch_type"] == "out"]
+    if punch_type == "in" and len(ins) > len(outs):
+        raise HTTPException(status_code=400, detail="Already punched in. Punch out first.")
+    if punch_type == "out" and len(outs) >= len(ins):
+        raise HTTPException(status_code=400, detail="No active punch-in found.")
+
+def _auto_punch_type(emp_id: int) -> str:
+    today_punches = AttendanceSheet.for_employee_today(emp_id)
+    ins = [p for p in today_punches if p["punch_type"] == "in"]
+    outs = [p for p in today_punches if p["punch_type"] == "out"]
+    return "out" if len(ins) > len(outs) else "in"
+
+def _is_duplicate_scanner_punch(emp_id: int, punch_type: str, timestamp: str, settings: dict) -> bool:
+    punches = AttendanceSheet.for_employee_today(emp_id)
+    if not punches:
+        return False
+    try:
+        new_ts = parse_timestamp(timestamp, settings)
+    except Exception:
+        return False
+    for p in reversed(punches):
+        if p.get("punch_type") != punch_type:
+            continue
+        try:
+            old_ts = parse_timestamp(p["timestamp"], settings)
+        except Exception:
+            continue
+        if abs((new_ts - old_ts).total_seconds()) < SCANNER_DEDUP_SECONDS:
+            return True
+    return False
+
+def _record_punch(
+    emp: dict,
+    punch_type: str,
+    settings: dict,
+    *,
+    lat: float,
+    lng: float,
+    status: str,
+    distance: float,
+    timestamp: Optional[str] = None,
+    skip_sequence_check: bool = False,
+) -> tuple[dict, Optional[dict]]:
+    ts = timestamp or now_iso(settings)
+    if not skip_sequence_check:
+        _validate_punch_sequence(emp["id"], punch_type)
+    record = AttendanceSheet.add(
+        emp_id=emp["id"],
+        emp_name=emp["name"],
+        punch_type=punch_type,
+        timestamp=ts,
+        lat=lat,
+        lng=lng,
+        status=status,
+        distance=round(distance, 1),
+    )
+    late_payload = _late_payload_for_punch_in(emp["id"], ts, settings) if punch_type == "in" else None
+    return record, late_payload
 
 def _day_late_info(punch_in, settings: dict, year: int, month: int, month_punches: list) -> dict:
     if not punch_in:
@@ -61,6 +149,17 @@ class PunchRequest(BaseModel):
     accuracy: Optional[float] = None
     is_mock: Optional[bool] = False
 
+class ScannerPunchRequest(BaseModel):
+    api_key: str
+    branch: str = "Salon"
+    punch_type: str = "auto"   # auto | in | out
+    emp_id: Optional[int] = None
+    phone: Optional[str] = None
+    scanner_user_id: Optional[str] = None
+    timestamp: Optional[str] = None
+    device_id: Optional[str] = None
+
+
 @router.post("/punch")
 def punch(req: PunchRequest, request: Request, current_user: dict = Depends(get_current_user)):
     if req.is_mock:
@@ -68,14 +167,21 @@ def punch(req: PunchRequest, request: Request, current_user: dict = Depends(get_
 
     global_s = SettingsSheet.get_all()
     s = _employee_settings(current_user, global_s)
+
+    if get_attendance_mode(s) == "scanner":
+        raise HTTPException(
+            status_code=400,
+            detail="Salon attendance is recorded by the face scanner. Mobile GPS punch is not available.",
+        )
     office_lat = float(s.get("office_lat", 19.06996))
     office_lng = float(s.get("office_lng", 72.83748))
     radius = int(s.get("radius_meters", 100))
 
     if s.get("wifi_lock_enabled") == "1":
-        client_ip = request.client.host
-        if s.get("wifi_ip") and client_ip != s["wifi_ip"]:
-            raise HTTPException(status_code=400, detail=f"Not on office WiFi. Your IP: {client_ip}")
+        client_ip = get_client_ip(request)
+        wifi_ip = s.get("wifi_ip") or ""
+        if wifi_ip and not is_office_ip_allowed(client_ip, wifi_ip):
+            raise HTTPException(status_code=400, detail=wifi_lock_error(client_ip, wifi_ip))
 
     distance = haversine(req.lat, req.lng, office_lat, office_lng)
     if distance > radius:
@@ -84,45 +190,18 @@ def punch(req: PunchRequest, request: Request, current_user: dict = Depends(get_
             detail=f"Outside office radius. You are {int(distance)}m away (allowed: {radius}m)."
         )
 
-    today_punches = AttendanceSheet.for_employee_today(current_user["id"])
-    ins  = [p for p in today_punches if p["punch_type"] == "in"]
-    outs = [p for p in today_punches if p["punch_type"] == "out"]
+    if req.punch_type not in ("in", "out"):
+        raise HTTPException(status_code=400, detail="punch_type must be in or out")
 
-    if req.punch_type == "in" and len(ins) > len(outs):
-        raise HTTPException(status_code=400, detail="Already punched in. Punch out first.")
-    if req.punch_type == "out" and len(outs) >= len(ins):
-        raise HTTPException(status_code=400, detail="No active punch-in found.")
-
-    now = now_iso(s)
-    record = AttendanceSheet.add(
-        emp_id=current_user["id"],
-        emp_name=current_user["name"],
-        punch_type=req.punch_type,
-        timestamp=now,
+    record, late_payload = _record_punch(
+        current_user,
+        req.punch_type,
+        s,
         lat=req.lat,
         lng=req.lng,
         status="approved",
         distance=round(distance, 1),
     )
-
-    late_payload = None
-    if req.punch_type == "in":
-        punch_dt = parse_timestamp(now, s)
-        month_punches = AttendanceSheet.for_employee_month(
-            current_user["id"], punch_dt.year, punch_dt.month
-        )
-        late_info = evaluate_punch_in_late(now, s)
-        summary = build_monthly_late_summary(month_punches, s, punch_dt.year, punch_dt.month)
-        day_key = punch_dt.date().isoformat()
-        day_detail = summary["days"].get(day_key, {})
-        message = late_message_for_punch(now, s, month_punches, punch_dt.year, punch_dt.month)
-        late_payload = {
-            **late_info,
-            "half_day_deduction": day_detail.get("half_day_deduction", False),
-            "forgiven": day_detail.get("forgiven", False),
-            "late_day_number": day_detail.get("late_day_number"),
-            "message": message,
-        }
 
     return {
         "success": True,
@@ -131,14 +210,207 @@ def punch(req: PunchRequest, request: Request, current_user: dict = Depends(get_
         "late": late_payload,
     }
 
+@router.post("/scanner")
+def scanner_punch(body: ScannerPunchRequest, request: Request):
+    """
+    Face scanner / LAN bridge endpoint.
+    Writes attendance to Google Sheet (no GPS). Secured by SCANNER_API_KEY.
+    """
+    global_s = SettingsSheet.get_all()
+    branch = BranchSheet.get_by_name(body.branch)
+    if not branch:
+        raise HTTPException(status_code=404, detail=f"Branch not found: {body.branch}")
+
+    branch_settings = effective_settings(global_s, branch)
+    branch_settings["branch_name"] = body.branch
+    if get_attendance_mode(branch_settings) != "scanner":
+        raise HTTPException(status_code=400, detail="This branch does not use face-scanner attendance")
+
+    verify_scanner_request(request, body.api_key, branch_settings.get("wifi_ip") or "")
+
+    emp = resolve_scanner_employee(
+        emp_id=body.emp_id,
+        phone=body.phone,
+        scanner_user_id=body.scanner_user_id,
+        branch=body.branch,
+    )
+    if str(emp.get("branch", "")).lower() != body.branch.lower():
+        raise HTTPException(status_code=400, detail="Employee is not assigned to this branch")
+
+    s = _employee_settings(emp, global_s)
+    punch_type = body.punch_type.lower()
+    if punch_type == "auto":
+        punch_type = _auto_punch_type(emp["id"])
+    elif punch_type not in ("in", "out"):
+        raise HTTPException(status_code=400, detail="punch_type must be auto, in, or out")
+
+    ts = body.timestamp or now_iso(s)
+    if _is_duplicate_scanner_punch(emp["id"], punch_type, ts, s):
+        return {"success": True, "duplicate": True, "message": "Ignored duplicate scanner event"}
+
+    office_lat = float(s.get("office_lat", 19.06996))
+    office_lng = float(s.get("office_lng", 72.83748))
+
+    record, late_payload = _record_punch(
+        emp,
+        punch_type,
+        s,
+        lat=office_lat,
+        lng=office_lng,
+        status="scanner",
+        distance=0,
+        timestamp=ts,
+    )
+
+    return {
+        "success": True,
+        "punch": record,
+        "employee": {"id": emp["id"], "name": emp["name"], "branch": emp.get("branch")},
+        "late": late_payload,
+        "source": "scanner",
+        "device_id": body.device_id,
+    }
+
+
+def ingest_scanner_rows(rows: list[dict], *, branch: str = "Salon", source: str = "scanner") -> dict:
+    """Bulk ingest parsed scanner / ATTLOG / CSV rows into Google Sheet."""
+    global_s = SettingsSheet.get_all()
+    branch_row = BranchSheet.get_by_name(branch)
+    if not branch_row:
+        raise HTTPException(status_code=404, detail=f"Branch not found: {branch}")
+
+    branch_settings = effective_settings(global_s, branch_row)
+    branch_settings["branch_name"] = branch
+    if get_attendance_mode(branch_settings) != "scanner":
+        raise HTTPException(status_code=400, detail=f"{branch} is not configured for scanner attendance")
+
+    office_lat = float(branch_settings.get("office_lat", 19.06996))
+    office_lng = float(branch_settings.get("office_lng", 72.83748))
+
+    created = []
+    skipped = []
+    duplicates = 0
+
+    for index, row in enumerate(rows, start=1):
+        try:
+            emp = resolve_scanner_employee(
+                scanner_user_id=row.get("scanner_user_id"),
+                name=row.get("name"),
+                branch=branch,
+            )
+            if str(emp.get("branch", "")).lower() != branch.lower():
+                skipped.append({"row": index, "reason": "Wrong branch", "pin": row.get("scanner_user_id")})
+                continue
+
+            s = _employee_settings(emp, global_s)
+            punch_type = (row.get("punch_type") or "auto").lower()
+            if punch_type == "auto":
+                punch_type = _auto_punch_type(emp["id"])
+            elif punch_type not in ("in", "out"):
+                skipped.append({"row": index, "reason": "Invalid punch_type"})
+                continue
+
+            ts = row.get("timestamp") or now_iso(s)
+            if _is_duplicate_scanner_punch(emp["id"], punch_type, ts, s):
+                duplicates += 1
+                continue
+
+            record, _ = _record_punch(
+                emp, punch_type, s,
+                lat=office_lat, lng=office_lng,
+                status="scanner", distance=0, timestamp=ts,
+                skip_sequence_check=True,
+            )
+            created.append({
+                "emp_id": emp["id"], "name": emp["name"],
+                "punch_type": punch_type, "timestamp": ts,
+                "id": record.get("id"), "source": source,
+            })
+        except HTTPException as exc:
+            skipped.append({"row": index, "pin": row.get("scanner_user_id"), "name": row.get("name"), "reason": exc.detail})
+        except Exception as exc:
+            skipped.append({"row": index, "reason": str(exc)})
+
+    synced_at = now_iso(branch_settings)
+    SettingsSheet.set("last_scanner_sync", synced_at)
+    return {
+        "success": True,
+        "synced_at": synced_at,
+        "count": len(created),
+        "created": created,
+        "duplicates": duplicates,
+        "skipped": skipped,
+        "source": source,
+    }
+
+
+class ScannerCsvImport(BaseModel):
+    api_key: str
+    branch: str = "Salon"
+    csv_text: str
+
+
+@router.post("/scanner/csv")
+def scanner_csv_import(body: ScannerCsvImport, request: Request):
+    """Import logs exported from AiFace software (Log Info → Save logs as CSV)."""
+    from utils.scanner_parse import parse_device_csv
+
+    verify_scanner_request(request, body.api_key, "")
+    rows = parse_device_csv(body.csv_text)
+    if not rows:
+        raise HTTPException(status_code=400, detail="No valid rows found in CSV")
+    return ingest_scanner_rows(rows, branch=body.branch, source="csv")
+
+
+class ScannerCsvAdminImport(BaseModel):
+    branch: str = "Salon"
+    csv_text: str
+
+
+class ScannerBatchEvent(BaseModel):
+    scanner_user_id: Optional[str] = None
+    name: Optional[str] = None
+    punch_type: str = "auto"
+    timestamp: Optional[str] = None
+
+
+class ScannerBatchRequest(BaseModel):
+    api_key: str
+    branch: str = "Salon"
+    events: List[ScannerBatchEvent]
+
+
+@router.post("/scanner/csv/admin")
+def scanner_csv_admin_import(body: ScannerCsvAdminImport, current_user: dict = Depends(require_admin)):
+    from utils.scanner_parse import parse_device_csv
+
+    rows = parse_device_csv(body.csv_text)
+    if not rows:
+        raise HTTPException(status_code=400, detail="No valid rows found in CSV")
+    return ingest_scanner_rows(rows, branch=body.branch, source="csv")
+
+
+@router.post("/scanner/batch")
+def scanner_batch_import(body: ScannerBatchRequest, request: Request):
+    """Real-time bridge: send multiple punch events in one call."""
+    verify_scanner_request(request, body.api_key, "")
+    rows = [e.dict() for e in body.events]
+    if not rows:
+        raise HTTPException(status_code=400, detail="No events provided")
+    return ingest_scanner_rows(rows, branch=body.branch, source="realtime")
+
+
 @router.get("/today")
 def today_status(current_user: dict = Depends(get_current_user)):
     global_s = SettingsSheet.get_all()
     s = _employee_settings(current_user, global_s)
     punches = AttendanceSheet.for_employee_today(current_user["id"])
     punches.sort(key=lambda p: p["timestamp"])
-    punch_in  = next((p for p in punches if p["punch_type"] == "in"),  None)
-    punch_out = next((p for p in punches if p["punch_type"] == "out"), None)
+    ins = [p for p in punches if p["punch_type"] == "in"]
+    outs = [p for p in punches if p["punch_type"] == "out"]
+    punched_in = len(ins) > len(outs)
+    punch_in = ins[0] if ins else None
+    punch_out = outs[-1] if outs and not punched_in else None
 
     late_today = None
     if punch_in:
@@ -161,12 +433,13 @@ def today_status(current_user: dict = Depends(get_current_user)):
 
     policy = get_late_policy(s)
     return {
-        "punched_in": punch_in is not None and punch_out is None,
+        "punched_in": punched_in,
         "punch_in": punch_in,
         "punch_out": punch_out,
         "all_punches": punches,
         "late": late_today,
         "late_policy": policy,
+        "attendance_mode": get_attendance_mode(s),
     }
 
 @router.get("/my/month")
@@ -195,6 +468,32 @@ def employee_late_summary(
     punches = AttendanceSheet.for_employee_month(emp_id, year, month)
     return build_monthly_late_summary(punches, s, year, month)
 
+@router.post("/map-raw")
+def map_raw_attendance(current_user: dict = Depends(require_admin)):
+    """Admin: map pending Raw_Attendance rows into monthly attendance tabs."""
+    try:
+        return map_pending_raw_to_attendance(limit=2000)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/map-raw-internal")
+def map_raw_attendance_internal(
+    x_map_secret: Optional[str] = Header(default=None, alias="X-Map-Secret"),
+):
+    """
+    Salon LAN bridge triggers this after writing Raw_Attendance.
+    Mapping always runs on the VPS — never on the laptop.
+    """
+    expected = (os.environ.get("MAP_RAW_SECRET") or "").strip()
+    if not expected or (x_map_secret or "").strip() != expected:
+        raise HTTPException(status_code=401, detail="Invalid map secret")
+    try:
+        return map_pending_raw_to_attendance(limit=2000)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @router.get("/date/{date_str}")
 def attendance_by_date(
     date_str: str,
@@ -206,13 +505,22 @@ def attendance_by_date(
         department=department or "",
         branch=branch or "",
     )
-    day_punches = AttendanceSheet.for_date(date_str)
     global_settings = SettingsSheet.get_all()
     try:
         day = datetime.fromisoformat(date_str).date()
         year, month = day.year, day.month
     except ValueError:
         year, month = datetime.now().year, datetime.now().month
+
+    # One cached read of attendance tab — filter in memory (was N sheet reads before).
+    month_all = AttendanceSheet.for_month(year, month)
+    day_punches = [
+        p for p in month_all
+        if local_date_from_timestamp(str(p.get("timestamp", "")), global_settings) == date_str
+    ]
+    month_by_emp: dict[str, list] = {}
+    for p in month_all:
+        month_by_emp.setdefault(str(p.get("emp_id")), []).append(p)
 
     month_holidays = HolidaySheet.all(month=f"{year}-{month:02d}")
 
@@ -221,10 +529,8 @@ def attendance_by_date(
         emp_id = str(emp["id"])
         settings = _employee_settings(emp, global_settings)
         emp_punches = [p for p in day_punches if str(p["emp_id"]) == emp_id]
-        emp_punches.sort(key=lambda p: p["timestamp"])
-        punch_in  = next((p for p in emp_punches if p["punch_type"] == "in"),  None)
-        punch_out = next((p for p in emp_punches if p["punch_type"] == "out"), None)
-        month_punches = AttendanceSheet.for_employee_month(emp["id"], year, month)
+        punch_in, punch_out = AttendanceSheet.day_first_in_last_out(emp_punches)
+        month_punches = month_by_emp.get(emp_id, [])
         late_info = _day_late_info(punch_in, settings, year, month, month_punches)
         holiday = holiday_on_date(month_holidays, emp["id"], date_str)
 
@@ -257,6 +563,10 @@ def attendance_by_date(
             "branch_name": emp.get("branch", ""),
             "punch_in": punch_in["timestamp"] if punch_in else None,
             "punch_out": punch_out["timestamp"] if punch_out else None,
+            "punch_source": (
+                punch_in.get("status") if punch_in and punch_in.get("status") == "scanner"
+                else (punch_out.get("status") if punch_out and punch_out.get("status") == "scanner" else "mobile")
+            ),
             "hours_worked": hours_worked,
             "regular_hours": regular_hours(hours_worked, settings) if hours_worked is not None else None,
             "overtime_hours": ot_hours,

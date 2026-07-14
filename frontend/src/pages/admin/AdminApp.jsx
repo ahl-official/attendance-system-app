@@ -1,10 +1,21 @@
 import React, { useState } from 'react'
+import MarkAttendance from '../employee/MarkAttendance'
 import AdminStaff from './AdminStaff'
 import AdminAttendance from './AdminAttendance'
 import AdminReports from './AdminReports'
+import AdminPayroll from './AdminPayroll'
 import AdminSettings from './AdminSettings'
 
 const TABS = [
+  {
+    id: 'punch', label: 'Punch',
+    icon: (a) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="9"/>
+      <path d="M8.5 14.5s1.5 2 3.5 2 3.5-2 3.5-2"/>
+      <path d="M9 9h.01M15 9h.01"/>
+      {a && <circle cx="12" cy="12" r="3" fill="currentColor" opacity="0.3"/>}
+    </svg>
+  },
   {
     id: 'staff', label: 'Staff',
     icon: (a) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -14,12 +25,20 @@ const TABS = [
     </svg>
   },
   {
-    id: 'attendance', label: 'Attendance',
+    id: 'attendance', label: 'Team',
     icon: (a) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
       <rect x="3" y="4" width="18" height="18" rx="2"/>
       <line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/>
       <line x1="3" y1="10" x2="21" y2="10"/>
       {a && <polyline points="9,15 11,17 15,13"/>}
+    </svg>
+  },
+  {
+    id: 'payroll', label: 'Salary',
+    icon: (a) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <line x1="12" y1="1" x2="12" y2="23"/>
+      <path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>
+      {a && <circle cx="12" cy="12" r="4" fill="currentColor" opacity="0.2"/>}
     </svg>
   },
   {
@@ -40,13 +59,15 @@ const TABS = [
 ]
 
 export default function AdminApp() {
-  const [tab, setTab] = useState('attendance')
+  const [tab, setTab] = useState('punch')
 
   return (
     <div className="app-shell">
       <div className="screen">
+        {tab === 'punch' && <MarkAttendance />}
         {tab === 'staff' && <AdminStaff />}
         {tab === 'attendance' && <AdminAttendance />}
+        {tab === 'payroll' && <AdminPayroll />}
         {tab === 'reports' && <AdminReports />}
         {tab === 'settings' && <AdminSettings />}
       </div>

@@ -105,3 +105,24 @@ function nowIso_() {
 function todayIso_() {
   return Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
 }
+
+/** Normalize sheet timestamp (Date object or ISO string) to yyyy-MM-dd for filtering. */
+function timestampDateKey_(ts) {
+  if (ts instanceof Date) {
+    return Utilities.formatDate(ts, 'Asia/Kolkata', 'yyyy-MM-dd');
+  }
+  var s = String(ts).trim();
+  if (s.length >= 10 && s.charAt(4) === '-' && s.charAt(7) === '-') {
+    return s.slice(0, 10);
+  }
+  var d = new Date(s);
+  if (!isNaN(d.getTime())) {
+    return Utilities.formatDate(d, 'Asia/Kolkata', 'yyyy-MM-dd');
+  }
+  return '';
+}
+
+function timestampMonthKey_(ts) {
+  var dk = timestampDateKey_(ts);
+  return dk ? dk.slice(0, 7) : '';
+}

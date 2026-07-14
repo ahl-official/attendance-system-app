@@ -40,6 +40,9 @@ function employeesCreate(args) {
     department: args.department || 'General',
     branch: args.branch || 'Back Office',
     designation: args.designation || 'Employee',
+    monthly_salary: args.monthly_salary || '',
+    prev_ot_hours: args.prev_ot_hours || 0,
+    prev_ot_minutes: args.prev_ot_minutes || 0,
     created_at: nowIso_(),
   };
   appendRow_(TAB.EMPLOYEES, rowToArray_(TAB.EMPLOYEES, row));
@@ -124,26 +127,26 @@ function attendanceAdd(args) {
 function attendanceForEmployeeToday(args) {
   var today = args.today || todayIso_();
   return getRecords_(TAB.ATTENDANCE).filter(function (r) {
-    return String(r.emp_id) === String(args.emp_id) && String(r.timestamp).slice(0, 10) === today;
+    return String(r.emp_id) === String(args.emp_id) && timestampDateKey_(r.timestamp) === today;
   });
 }
 
 function attendanceForEmployeeMonth(args) {
   var prefix = args.year + '-' + String(args.month).padStart(2, '0');
   return getRecords_(TAB.ATTENDANCE).filter(function (r) {
-    return String(r.emp_id) === String(args.emp_id) && String(r.timestamp).indexOf(prefix) === 0;
+    return String(r.emp_id) === String(args.emp_id) && timestampMonthKey_(r.timestamp) === prefix;
   });
 }
 
 function attendanceForDate(args) {
   return getRecords_(TAB.ATTENDANCE).filter(function (r) {
-    return String(r.timestamp).slice(0, 10) === args.date_str;
+    return timestampDateKey_(r.timestamp) === args.date_str;
   });
 }
 
 function attendanceForEmployeeDate(args) {
   return getRecords_(TAB.ATTENDANCE).filter(function (r) {
-    return String(r.emp_id) === String(args.emp_id) && String(r.timestamp).slice(0, 10) === args.date_str;
+    return String(r.emp_id) === String(args.emp_id) && timestampDateKey_(r.timestamp) === args.date_str;
   });
 }
 
@@ -451,4 +454,80 @@ function reportsDelete(args) {
   if (!idx) return false;
   deleteRow_(TAB.REPORTS, idx);
   return true;
+}
+
+// ─── AiFace raw ingest (Pipeline A) ──────────────────────────────────────────
+
+function aifaceIngestRaw(args) {
+  var records = (args && args.records) || [];
+  if (!records.length) {
+    return { ok: true, received: 0, inserted: 0, duplicates: 0 };
+  }
+  if (records.length > 1000) {
+    return { ok: false, error: 'Maximum 1000 records per request.' };
+  }
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(TAB.RAW_ATTENDANCE);
+  if (!sheet) {
+    sheet = ss.insertSheet(TAB.RAW_ATTENDANCE);
+  }
+
+  var headers = HEADERS.Raw_Attendance;
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sheet.setFrozenRows(1);
+  }
+
+  var existing = {};
+  var lastRow = sheet.getLastRow();
+  if (lastRow >= 2) {
+    var ids = sheet.getRange(2, 1, lastRow - 1, 1).getDisplayValues();
+    ids.forEach(function (r) {
+      var id = String(r[0] || '').trim();
+      if (id) existing[id] = true;
+    });
+  }
+
+  var receivedAt = Utilities.formatDate(
+    new Date(),
+    Session.getScriptTimeZone() || 'Asia/Kolkata',
+    'yyyy-MM-dd HH:mm:ss'
+  );
+
+  var rows = [];
+  var duplicates = 0;
+  records.forEach(function (r) {
+    var id = String(r.record_id || '').trim();
+    if (!id || existing[id]) {
+      duplicates++;
+      return;
+    }
+    var timestamp = String(r.punch_timestamp || '').trim();
+    rows.push([
+      id,
+      String(r.device_sn || ''),
+      String(r.employee_id || ''),
+      String(r.employee_name || ''),
+      timestamp,
+      timestamp.slice(0, 10),
+      timestamp.slice(11, 19),
+      String(r.verify_mode || ''),
+      String(r.inout || ''),
+      String(r.event || ''),
+      receivedAt
+    ]);
+    existing[id] = true;
+  });
+
+  if (rows.length) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, headers.length).setValues(rows);
+  }
+
+  return {
+    ok: true,
+    received: records.length,
+    inserted: rows.length,
+    duplicates: duplicates
+  };
 }

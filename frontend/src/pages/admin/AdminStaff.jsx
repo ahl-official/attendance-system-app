@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { api } from '../../utils/api'
-import { format, getDaysInMonth, startOfMonth, getDay, isAfter, parseISO } from 'date-fns'
-import { formatLocalTime, localDateKey, hoursBetween, nowIST, isTodayIST } from '../../utils/datetime'
-import { isWeekOff, overtimeHours, shiftDurationHours } from '../../utils/shift'
+import { format, getDaysInMonth, startOfMonth, getDay, isAfter } from 'date-fns'
+import { formatLocalTime, nowIST, isTodayIST } from '../../utils/datetime'
+import { cleanedDayMap, sumCleanedHours } from '../../utils/attendanceClean'
+import { isWeekOff, shiftDurationHours } from '../../utils/shift'
 import { useToast } from '../../context/ToastContext'
 import EmployeeUpload from '../../components/EmployeeUpload'
 
@@ -11,19 +12,13 @@ const DAY_LABELS = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
 function buildCalendar(year, month, punches, settings, lateDays = {}) {
   const days = getDaysInMonth(new Date(year, month - 1))
   const firstDay = getDay(startOfMonth(new Date(year, month - 1)))
-  const dayMap = {}
-  for (const p of punches) {
-    const d = localDateKey(p.timestamp)
-    if (!d) continue
-    if (!dayMap[d]) dayMap[d] = { in: null, out: null }
-    if (p.punch_type === 'in' && !dayMap[d].in) dayMap[d].in = p.timestamp
-    if (p.punch_type === 'out') dayMap[d].out = p.timestamp
-  }
+  const dayMap = cleanedDayMap(punches, settings)
   const cells = []
   for (let i = 0; i < firstDay; i++) cells.push(null)
   for (let d = 1; d <= days; d++) {
     const key = `${year}-${String(month).padStart(2,'0')}-${String(d).padStart(2,'0')}`
-    const data = dayMap[key] || null
+    const cleaned = dayMap[key] || null
+    const data = cleaned ? { in: cleaned.in, out: cleaned.out } : null
     const date = new Date(year, month-1, d)
     const weekOff = isWeekOff(date, settings)
     const future = isAfter(date, nowIST()) && !isTodayIST(date)
@@ -33,7 +28,7 @@ function buildCalendar(year, month, punches, settings, lateDays = {}) {
     else if (weekOff) status = 'weekend'
     else if (data?.in) {
       status = 'present'
-      if (data.in && data.out) ot = overtimeHours(hoursBetween(data.in, data.out), settings)
+      ot = cleaned?.overtime || 0
     }
     else if (!future && !weekOff) status = 'absent'
     cells.push({ day: d, key, status, data, isToday: isTodayIST(date), overtime: ot, late: lateDays[key] || null })
@@ -67,7 +62,7 @@ function EmployeeDetail({ emp, onBack }) {
       api.employeeMonth(emp.id, year, month),
       api.employeeLateSummary(emp.id, year, month),
     ]).then(([d, late]) => {
-      setPunches(d)
+      setPunches(Array.isArray(d) ? d : [])
       setLateSummary(late)
       setLoading(false)
     }).catch(() => setLoading(false))
@@ -77,32 +72,15 @@ function EmployeeDetail({ emp, onBack }) {
   const present = cells.filter(c => c?.status === 'present').length
   const absent = cells.filter(c => c?.status === 'absent').length
   const shiftHrs = shiftDurationHours(settings)
+  const { totalHours, totalOT } = sumCleanedHours(punches, settings)
+  const cleaned = useMemo(() => cleanedDayMap(punches, settings), [punches, settings])
 
-  let totalHours = 0
-  let totalOT = 0
-  const seenDays = new Set()
-  for (const p of punches) {
-    const d = localDateKey(p.timestamp)
-    if (!d || seenDays.has(d)) continue
-    seenDays.add(d)
-    const dayPunches = punches.filter(x => localDateKey(x.timestamp) === d)
-    const inP = dayPunches.find(x => x.punch_type === 'in')
-    const outP = dayPunches.find(x => x.punch_type === 'out')
-    if (inP && outP) {
-      const h = hoursBetween(inP.timestamp, outP.timestamp)
-      if (h != null) {
-        totalHours += h
-        totalOT += overtimeHours(h, settings)
-      }
-    }
-  }
-
-  const selectedPunches = selected ? punches.filter(p => localDateKey(p.timestamp) === selected) : []
-  const selectedIn = selectedPunches.find(p => p.punch_type === 'in')
-  const selectedOut = selectedPunches.find(p => p.punch_type === 'out')
-  const selectedHoursNum = selectedIn && selectedOut ? hoursBetween(selectedIn.timestamp, selectedOut.timestamp) : null
+  const selectedDay = selected ? cleaned[selected] : null
+  const selectedIn = selectedDay?.punchIn || null
+  const selectedOut = selectedDay?.punchOut || null
+  const selectedHoursNum = selectedDay?.hours ?? null
   const selectedHours = selectedHoursNum != null ? selectedHoursNum.toFixed(1) : null
-  const selectedOT = selectedHoursNum != null ? overtimeHours(selectedHoursNum, settings).toFixed(1) : null
+  const selectedOT = selectedDay?.overtime != null ? selectedDay.overtime.toFixed(1) : null
 
   const initials = emp.name.split(' ').map(w => w[0]).join('').toUpperCase().slice(0, 2)
 

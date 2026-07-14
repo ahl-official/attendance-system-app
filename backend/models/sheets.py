@@ -2,7 +2,7 @@
 Google Sheets as the sole database.
 
 Sheet layout (one Google Spreadsheet, multiple tabs):
-  employees   | id | name | phone | role | department | branch | designation | created_at
+  employees   | id | name | phone | role | department | branch | designation | monthly_salary | prev_ot_hours | prev_ot_minutes | created_at
   attendance  | id | emp_id | emp_name | punch_type | timestamp | lat | lng | status | distance_from_office
   settings    | key | value          (single row per key)
   branches    | id | name
@@ -23,6 +23,7 @@ import shutil
 import base64
 import threading
 import re
+import time
 from pathlib import Path
 from datetime import datetime, date
 from typing import Optional, List, Dict, Any
@@ -53,7 +54,7 @@ SCOPES = [
 ]
 
 SHEET_HEADERS = {
-    "employees":   ["id", "name", "phone", "role", "department", "branch", "designation", "created_at"],
+    "employees":   ["id", "name", "phone", "role", "department", "branch", "designation", "monthly_salary", "prev_ot_hours", "prev_ot_minutes", "created_at"],
     "attendance":  ["id", "emp_id", "emp_name", "punch_type", "timestamp", "lat", "lng", "status", "distance_from_office"],
     "settings":    ["key", "value"],
     "branches":    ["id", "name", "office_lat", "office_lng", "radius_meters",
@@ -81,12 +82,16 @@ DEFAULT_SETTINGS = {
     "standard_shift_hours": "9",
     "working_days":       '["Mon","Tue","Wed","Thu","Fri","Sat"]',
     "timezone":           "Asia/Kolkata",
+    "payroll_ot_multiplier": "1.5",
+    "payroll_late_half_day_fraction": "0.5",
+    "payroll_late_buffer_minutes": "6",
+    "payroll_late_free_allowance": "6",
 }
 
 DEFAULT_EMPLOYEES = [
-    [1, "Admin User", "9999999999", "admin", "General", "Back Office", "Administrator"],
-    [2, "Admin Demo", "9000000000", "admin", "General", "Back Office", "Administrator"],
-    [3, "Employee Demo", "9111111111", "employee", "General", "Back Office", "Employee"],
+    [1, "Admin User", "9999999999", "employee", "General", "Back Office", "Staff"],
+    [2, "Amit", "9930068840", "admin", "General", "Back Office", "Administrator"],
+    [3, "Aman", "7021247525", "admin", "General", "Back Office", "Administrator"],
     [4, "Salon Demo", "9222222222", "employee", "General", "Salon", "Stylist"],
 ]
 
@@ -94,6 +99,9 @@ _client_lock = threading.Lock()
 _local_lock = threading.RLock()
 _gc = None
 _spreadsheet = None
+_worksheet_cache: Dict[str, Any] = {}
+_records_cache: Dict[str, tuple] = {}  # tab -> (expires_monotonic, records)
+_RECORDS_TTL_SECONDS = 120.0
 _BUNDLED_LOCAL_DB = _BACKEND_DIR / "local_data.json"
 
 
@@ -379,25 +387,127 @@ def get_spreadsheet():
             ) from exc
 
 
+def _invalidate_sheet_cache(tab_name: Optional[str] = None) -> None:
+    """Drop cached worksheet handles / row caches after writes or on reconnect."""
+    with _client_lock:
+        if tab_name is None:
+            _worksheet_cache.clear()
+            _records_cache.clear()
+        else:
+            _worksheet_cache.pop(tab_name, None)
+            _records_cache.pop(tab_name, None)
+
+
+def _headers_for_tab(tab_name: str) -> List[str]:
+    if tab_name in SHEET_HEADERS:
+        return list(SHEET_HEADERS[tab_name])
+    if re.match(r"^attendance_\d{4}-\d{2}$", tab_name):
+        return list(SHEET_HEADERS["attendance"])
+    raise KeyError(f"No headers defined for tab {tab_name}")
+
+
+def attendance_month_tab(year: int, month: int) -> str:
+    return f"attendance_{int(year):04d}-{int(month):02d}"
+
+
+def _year_month_from_timestamp(timestamp: str, settings: Optional[dict] = None) -> tuple[int, int]:
+    settings = settings or {}
+    try:
+        dt = parse_timestamp(timestamp, settings)
+        return dt.year, dt.month
+    except Exception:
+        now = datetime.now()
+        return now.year, now.month
+
+
 def get_sheet(tab_name: str):
+    with _client_lock:
+        cached = _worksheet_cache.get(tab_name)
+        if cached is not None:
+            return cached
+
+    headers = _headers_for_tab(tab_name)
     ss = get_spreadsheet()
     if _using_local_store():
         try:
-            return ss.worksheet(tab_name)
+            ws = ss.worksheet(tab_name)
         except WorksheetNotFound:
-            ws = ss.add_worksheet(title=tab_name, rows=1000, cols=20)
-            ws.append_row(SHEET_HEADERS[tab_name])
-            return ws
+            ws = ss.add_worksheet(title=tab_name, rows=2000, cols=len(headers) + 2)
+            ws.append_row(headers)
+        with _client_lock:
+            _worksheet_cache[tab_name] = ws
+        return ws
     gspread, _ = _ensure_gspread()
     try:
-        return ss.worksheet(tab_name)
+        ws = ss.worksheet(tab_name)
     except gspread.WorksheetNotFound:
-        ws = ss.add_worksheet(title=tab_name, rows=1000, cols=20)
-        ws.append_row(SHEET_HEADERS[tab_name])
-        return ws
+        ws = ss.add_worksheet(title=tab_name, rows=2000, cols=len(headers) + 2)
+        ws.append_row(headers)
+    # Ensure header row exists on empty sheets
+    try:
+        if not ws.row_values(1):
+            ws.append_row(headers)
+    except Exception:
+        pass
+    with _client_lock:
+        _worksheet_cache[tab_name] = ws
+    return ws
 
+
+def _get_cached_records(tab_name: str) -> List[dict]:
+    """Read tab rows with a short TTL to stay under Sheets API per-minute quotas."""
+    now = time.monotonic()
+    with _client_lock:
+        hit = _records_cache.get(tab_name)
+        if hit and hit[0] > now:
+            return [dict(r) for r in hit[1]]
+
+    ws = get_sheet(tab_name)
+    records = [dict(r) for r in ws.get_all_records()]
+    with _client_lock:
+        _records_cache[tab_name] = (now + _RECORDS_TTL_SECONDS, records)
+    return [dict(r) for r in records]
+
+
+def _tab_exists(tab_name: str) -> bool:
+    with _client_lock:
+        if tab_name in _worksheet_cache:
+            return True
+    try:
+        ss = get_spreadsheet()
+        if _using_local_store():
+            ss.worksheet(tab_name)
+            return True
+        gspread, _ = _ensure_gspread()
+        try:
+            ss.worksheet(tab_name)
+            return True
+        except gspread.WorksheetNotFound:
+            return False
+    except Exception:
+        return False
+
+
+def _get_cached_records_if_exists(tab_name: str) -> List[dict]:
+    if not _tab_exists(tab_name):
+        return []
+    return _get_cached_records(tab_name)
 
 def get_datastore_info() -> dict:
+    # Cache metadata briefly — listing worksheets is a Sheets API read.
+    now = time.monotonic()
+    with _client_lock:
+        meta = _records_cache.get("__datastore_info__")
+        if meta and meta[0] > now:
+            return dict(meta[1])
+
+    info = _get_datastore_info_uncached()
+    with _client_lock:
+        _records_cache["__datastore_info__"] = (now + _RECORDS_TTL_SECONDS, dict(info))
+    return info
+
+
+def _get_datastore_info_uncached() -> dict:
     if _using_apps_script():
         info = {
             "type": "apps_script",
@@ -437,7 +547,7 @@ def get_datastore_info() -> dict:
     if os.environ.get("GOOGLE_SHEETS_CREDS_B64", "").strip() and not _resolve_creds_raw():
         info["connection_error"] = (
             "GOOGLE_SHEETS_CREDS_B64 is invalid. "
-            "Re-paste the full single line in Vercel with no quotes or line breaks."
+            "Re-paste the full single line with no quotes or line breaks."
         )
         info["type"] = "disconnected"
         return info
@@ -458,7 +568,6 @@ def get_datastore_info() -> dict:
         info["connection_error"] = str(exc)
         info["type"] = "disconnected"
     return info
-
 
 def init_sheets():
     """Called at startup — ensures all tabs + default data exist."""
@@ -483,21 +592,43 @@ def init_sheets():
     existing = {ws.title for ws in ss.worksheets()}
 
     for tab, headers in SHEET_HEADERS.items():
+        if tab == "attendance":
+            continue  # monthly tabs: attendance_YYYY-MM
         if tab not in existing:
             ws = ss.add_worksheet(title=tab, rows=1000, cols=len(headers) + 2)
             ws.append_row(headers)
+
+    # Ensure current month attendance tab exists
+    try:
+        now = datetime.now()
+        month_tab = attendance_month_tab(now.year, now.month)
+        get_sheet(month_tab)
+    except Exception as exc:
+        print(f"Could not ensure monthly attendance tab: {exc}")
 
     if _using_local_store():
         with _local_lock:
             local_ss = LocalSpreadsheet()
             db = local_ss._read_db()
             for tab, headers in SHEET_HEADERS.items():
+                if tab == "attendance":
+                    continue
                 rows = db.setdefault(tab, [headers])
                 if not rows:
                     rows.append(headers)
                 if rows[0] != headers:
                     rows.insert(0, headers)
                 db[tab] = [rows[0]] + [row for row in rows[1:] if row != headers]
+            # current month attendance tab
+            now = datetime.now()
+            month_tab = attendance_month_tab(now.year, now.month)
+            month_headers = SHEET_HEADERS["attendance"]
+            rows = db.setdefault(month_tab, [month_headers])
+            if not rows:
+                rows.append(month_headers)
+            if rows[0] != month_headers:
+                rows.insert(0, month_headers)
+            db[month_tab] = [rows[0]] + [row for row in rows[1:] if row != month_headers]
             local_ss._write_db(db)
 
     # Seed default settings
@@ -512,6 +643,7 @@ def init_sheets():
     _ensure_default_branches()
     _migrate_branch_late_policies()
     _migrate_head_office_employees()
+    _migrate_employee_salary_column()
 
     # Seed default department
     if not get_sheet("departments").get_all_records():
@@ -532,7 +664,7 @@ def init_sheets():
             continue
         emp_id = default_id if default_id not in existing_ids else next_id
         next_id = max(next_id, emp_id + 1)
-        emp_ws.append_row([emp_id, name, phone, role, department, branch, designation, now_iso()])
+        emp_ws.append_row([emp_id, name, phone, role, department, branch, designation, "", "0", "0", now_iso()])
         existing_phones.add(phone)
         existing_ids.append(emp_id)
 
@@ -590,8 +722,7 @@ class EmployeeSheet:
     def all(search: str = "", department: str = "", branch: str = "") -> List[dict]:
         if _using_apps_script():
             return _as("employees.all", {"search": search, "department": department, "branch": branch})
-        ws = get_sheet("employees")
-        records = ws.get_all_records()
+        records = _get_cached_records("employees")
         result = []
         for r in records:
             if search and search.lower() not in r["name"].lower() and search not in r["phone"]:
@@ -607,8 +738,7 @@ class EmployeeSheet:
     def get_by_id(emp_id: int) -> Optional[dict]:
         if _using_apps_script():
             return _as("employees.get_by_id", {"emp_id": emp_id})
-        ws = get_sheet("employees")
-        for r in ws.get_all_records():
+        for r in _get_cached_records("employees"):
             if str(r.get("id")) == str(emp_id):
                 return dict(r)
         return None
@@ -617,8 +747,7 @@ class EmployeeSheet:
     def get_by_phone(phone: str) -> Optional[dict]:
         if _using_apps_script():
             return _as("employees.get_by_phone", {"phone": phone})
-        ws = get_sheet("employees")
-        for r in ws.get_all_records():
+        for r in _get_cached_records("employees"):
             if str(r.get("phone", "")).strip() == str(phone).strip():
                 return dict(r)
         return None
@@ -634,8 +763,9 @@ class EmployeeSheet:
         if EmployeeSheet.get_by_phone(phone):
             raise ValueError("Phone number already registered")
         new_id = _next_id(ws)
-        row = [new_id, name, phone, role, department or "", branch or "", designation or "", now_iso()]
+        row = [new_id, name, phone, role, department or "", branch or "", designation or "", "", "0", "0", now_iso()]
         ws.append_row(row)
+        _invalidate_sheet_cache("employees")
         return {"id": new_id, "name": name, "phone": phone, "role": role,
                 "department": department, "branch": branch, "designation": designation}
 
@@ -684,6 +814,7 @@ class EmployeeSheet:
         rec = _row_to_dict(headers, row)
         rec.update(fields)
         ws.update(f"A{row_idx}", [[rec.get(h, "") for h in headers]])
+        _invalidate_sheet_cache("employees")
         return rec
 
     @staticmethod
@@ -695,14 +826,43 @@ class EmployeeSheet:
         if not row_idx:
             return False
         ws.delete_rows(row_idx)
+        _invalidate_sheet_cache("employees")
         return True
 
 
 # ---------------------------------------------------------------------------
-# Attendance
+# Attendance (monthly tabs: attendance_YYYY-MM)
 # ---------------------------------------------------------------------------
 
 class AttendanceSheet:
+    @staticmethod
+    def month_tab(year: int, month: int) -> str:
+        return attendance_month_tab(year, month)
+
+    @staticmethod
+    def _records_for_month(year: int, month: int) -> List[dict]:
+        """Load punches for one month from monthly tab (+ legacy attendance tab if present)."""
+        if _using_apps_script():
+            return [dict(r) for r in _as("attendance.for_month", {"year": year, "month": month})]
+
+        settings = SettingsSheet.get_all()
+        tab = attendance_month_tab(year, month)
+        rows = [dict(r) for r in _get_cached_records(tab)]
+
+        # Legacy flat "attendance" tab — include only rows for this month
+        legacy = _get_cached_records_if_exists("attendance")
+        for r in legacy:
+            ts = str(r.get("timestamp", ""))
+            if not ts:
+                continue
+            try:
+                local_dt = parse_timestamp(ts, settings)
+                if local_dt.year == year and local_dt.month == month:
+                    rows.append(dict(r))
+            except ValueError:
+                continue
+        return rows
+
     @staticmethod
     def add(emp_id: int, emp_name: str, punch_type: str, timestamp: str,
             lat: float, lng: float, status: str, distance: float) -> dict:
@@ -716,11 +876,15 @@ class AttendanceSheet:
                 **row,
                 "distance_from_office": row.get("distance_from_office", row.get("distance", distance)),
             }
-        ws = get_sheet("attendance")
+        settings = SettingsSheet.get_all()
+        year, month = _year_month_from_timestamp(timestamp, settings)
+        tab = attendance_month_tab(year, month)
+        ws = get_sheet(tab)
         new_id = _next_id(ws)
         row = [new_id, emp_id, emp_name, punch_type, timestamp,
                round(lat, 6), round(lng, 6), status, round(distance, 1)]
         ws.append_row(row)
+        _invalidate_sheet_cache(tab)
         return {
             "id": new_id, "emp_id": emp_id, "emp_name": emp_name,
             "punch_type": punch_type, "timestamp": timestamp,
@@ -728,14 +892,32 @@ class AttendanceSheet:
         }
 
     @staticmethod
+    def all_records() -> List[dict]:
+        """Current calendar month only (monthly storage model)."""
+        settings = SettingsSheet.get_all()
+        try:
+            now = parse_timestamp(now_iso(settings), settings)
+        except Exception:
+            now = datetime.now()
+        return AttendanceSheet._records_for_month(now.year, now.month)
+
+    @staticmethod
     def for_employee_today(emp_id: int) -> List[dict]:
         settings = SettingsSheet.get_all()
         today = today_iso(settings)
         if _using_apps_script():
-            return [dict(r) for r in _as("attendance.for_employee_today", {"emp_id": emp_id, "today": today})]
-        ws = get_sheet("attendance")
+            rows = _as("attendance.for_employee_today", {"emp_id": emp_id, "today": today})
+            return [
+                dict(r) for r in rows
+                if local_date_from_timestamp(str(r.get("timestamp", "")), settings) == today
+            ]
+        try:
+            y, m = int(today[:4]), int(today[5:7])
+        except Exception:
+            now = datetime.now()
+            y, m = now.year, now.month
         return [
-            dict(r) for r in ws.get_all_records()
+            dict(r) for r in AttendanceSheet._records_for_month(y, m)
             if str(r.get("emp_id")) == str(emp_id)
             and local_date_from_timestamp(str(r.get("timestamp", "")), settings) == today
         ]
@@ -757,56 +939,48 @@ class AttendanceSheet:
                 except ValueError:
                     continue
             return result
-        settings = SettingsSheet.get_all()
-        ws = get_sheet("attendance")
-        result = []
-        for r in ws.get_all_records():
-            if str(r.get("emp_id")) != str(emp_id):
-                continue
-            ts = str(r.get("timestamp", ""))
-            if not ts:
-                continue
-            try:
-                local_dt = parse_timestamp(ts, settings)
-                if local_dt.year == year and local_dt.month == month:
-                    result.append(dict(r))
-            except ValueError:
-                continue
-        return result
+        return [
+            dict(r) for r in AttendanceSheet._records_for_month(year, month)
+            if str(r.get("emp_id")) == str(emp_id)
+        ]
+
+    @staticmethod
+    def for_month(year: int, month: int) -> List[dict]:
+        return [dict(r) for r in AttendanceSheet._records_for_month(year, month)]
 
     @staticmethod
     def for_date(date_str: str) -> List[dict]:
+        settings = SettingsSheet.get_all()
         if _using_apps_script():
-            settings = SettingsSheet.get_all()
             rows = _as("attendance.for_date", {"date_str": date_str})
             return [
                 dict(r) for r in rows
                 if local_date_from_timestamp(str(r.get("timestamp", "")), settings) == date_str
             ]
-        settings = SettingsSheet.get_all()
-        ws = get_sheet("attendance")
+        try:
+            y, m = int(date_str[:4]), int(date_str[5:7])
+        except Exception:
+            now = datetime.now()
+            y, m = now.year, now.month
         return [
-            dict(r) for r in ws.get_all_records()
+            dict(r) for r in AttendanceSheet._records_for_month(y, m)
             if local_date_from_timestamp(str(r.get("timestamp", "")), settings) == date_str
         ]
 
     @staticmethod
     def for_employee_date(emp_id: int, date_str: str) -> List[dict]:
-        if _using_apps_script():
-            settings = SettingsSheet.get_all()
-            rows = _as("attendance.for_employee_date", {"emp_id": emp_id, "date_str": date_str})
-            return [
-                dict(r) for r in rows
-                if local_date_from_timestamp(str(r.get("timestamp", "")), settings) == date_str
-            ]
-        settings = SettingsSheet.get_all()
-        ws = get_sheet("attendance")
         return [
-            dict(r) for r in ws.get_all_records()
+            dict(r) for r in AttendanceSheet.for_date(date_str)
             if str(r.get("emp_id")) == str(emp_id)
-            and local_date_from_timestamp(str(r.get("timestamp", "")), settings) == date_str
         ]
 
+    @staticmethod
+    def day_first_in_last_out(punches: List[dict]) -> tuple[Optional[dict], Optional[dict]]:
+        """Collapse multi-scan days to first punch-in and last punch-out."""
+        ordered = sorted(punches, key=lambda p: str(p.get("timestamp") or ""))
+        ins = [p for p in ordered if str(p.get("punch_type") or "").lower() == "in"]
+        outs = [p for p in ordered if str(p.get("punch_type") or "").lower() == "out"]
+        return (ins[0] if ins else None, outs[-1] if outs else None)
 
 # ---------------------------------------------------------------------------
 # Settings
@@ -817,8 +991,7 @@ class SettingsSheet:
     def get_all() -> dict:
         if _using_apps_script():
             return _as("settings.get_all")
-        ws = get_sheet("settings")
-        records = ws.get_all_records()
+        records = _get_cached_records("settings")
         result = {}
         for r in records:
             result[r["key"]] = r["value"]
@@ -839,6 +1012,7 @@ class SettingsSheet:
             ws.update_cell(row_idx, 2, value)
         else:
             ws.append_row([key, value])
+        _invalidate_sheet_cache("settings")
 
     @staticmethod
     def update_many(updates: dict):
@@ -855,7 +1029,7 @@ class SettingsSheet:
                 ws.update_cell(existing[key], 2, str_val)
             else:
                 ws.append_row([key, str_val])
-
+        _invalidate_sheet_cache("settings")
 
 # ---------------------------------------------------------------------------
 # Branches
@@ -941,13 +1115,25 @@ def _migrate_head_office_employees():
             emp_ws.update_cell(idx, branch_col, "Back Office")
 
 
+def _migrate_employee_salary_column():
+    """Add monthly_salary + OT carry-forward columns to employees tab if missing."""
+    ws = get_sheet("employees")
+    headers = list(ws.row_values(1))
+    needed = ["monthly_salary", "prev_ot_hours", "prev_ot_minutes"]
+    for col_name in needed:
+        if col_name in headers:
+            continue
+        col = len(headers) + 1
+        ws.update_cell(1, col, col_name)
+        headers.append(col_name)
+
+
 class BranchSheet:
     @staticmethod
     def all() -> List[dict]:
         if _using_apps_script():
             return [serialize_branch(dict(r)) for r in _as("branches.all")]
-        ws = get_sheet("branches")
-        return [serialize_branch(dict(r)) for r in ws.get_all_records()]
+        return [serialize_branch(dict(r)) for r in _get_cached_records("branches")]
 
     @staticmethod
     def get_by_id(branch_id: int) -> Optional[dict]:
@@ -979,6 +1165,7 @@ class BranchSheet:
         new_id = _next_id(ws)
         rules = rules_from_global(SettingsSheet.get_all())
         ws.append_row(_branch_row(new_id, name, rules))
+        _invalidate_sheet_cache("branches")
         return serialize_branch({"id": new_id, "name": name, **rules})
 
     @staticmethod
@@ -1001,6 +1188,7 @@ class BranchSheet:
             updates["working_days"] = json.dumps(updates["working_days"])
         rec.update(updates)
         ws.update(f"A{row_idx}", [[rec.get(h, "") for h in headers]])
+        _invalidate_sheet_cache("branches")
         return serialize_branch(rec)
 
     @staticmethod
@@ -1012,6 +1200,7 @@ class BranchSheet:
         if not row_idx:
             return False
         ws.delete_rows(row_idx)
+        _invalidate_sheet_cache("branches")
         return True
 
 
@@ -1024,9 +1213,7 @@ class DeptSheet:
     def all() -> List[dict]:
         if _using_apps_script():
             return [dict(r) for r in _as("departments.all")]
-        ws = get_sheet("departments")
-        return [dict(r) for r in ws.get_all_records()]
-
+        return [dict(r) for r in _get_cached_records("departments")]
     @staticmethod
     def get_by_name(name: str) -> Optional[dict]:
         for d in DeptSheet.all():
@@ -1043,6 +1230,7 @@ class DeptSheet:
         ws = get_sheet("departments")
         new_id = _next_id(ws)
         ws.append_row([new_id, name])
+        _invalidate_sheet_cache("departments")
         return {"id": new_id, "name": name}
 
     @staticmethod
@@ -1054,6 +1242,7 @@ class DeptSheet:
         if not row_idx:
             return False
         ws.delete_rows(row_idx)
+        _invalidate_sheet_cache("departments")
         return True
 
 
@@ -1118,8 +1307,7 @@ class HolidaySheet:
         if _using_apps_script():
             rows = _as("holidays.all", {"month": month})
             return [HolidaySheet._serialize(r, employees) for r in rows]
-        ws = get_sheet("holidays")
-        records = ws.get_all_records()
+        records = _get_cached_records("holidays")
         if month:
             records = [r for r in records if str(r.get("month", "")) == month]
         return [HolidaySheet._serialize(r, employees) for r in records]

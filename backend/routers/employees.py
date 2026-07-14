@@ -13,6 +13,7 @@ class EmployeeCreate(BaseModel):
     department: Optional[str] = None
     branch: Optional[str] = None
     designation: Optional[str] = None
+    monthly_salary: Optional[float] = None
 
 class EmployeeBulkRow(BaseModel):
     name: str
@@ -32,7 +33,9 @@ class EmployeeUpdate(BaseModel):
     department: Optional[str] = None
     branch: Optional[str] = None
     designation: Optional[str] = None
+    monthly_salary: Optional[float] = None
 
+@router.get("")
 @router.get("/")
 def list_employees(
     search: Optional[str] = None,
@@ -86,6 +89,9 @@ def create_employee(emp: EmployeeCreate, current_user: dict = Depends(require_ad
             department=emp.department or "", branch=emp.branch or "",
             designation=emp.designation or "",
         )
+        if emp.monthly_salary is not None and emp.monthly_salary >= 0:
+            EmployeeSheet.update(new["id"], {"monthly_salary": round(emp.monthly_salary, 2)})
+            new = EmployeeSheet.get_by_id(new["id"]) or new
         return {**new, "department_name": new.get("department", ""), "branch_name": new.get("branch", "")}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

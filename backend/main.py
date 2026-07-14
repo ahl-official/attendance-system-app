@@ -1,12 +1,15 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
-from datetime import datetime
+from pathlib import Path
 from utils.datetime_utils import now_iso
-from routers import auth, employees, attendance, settings, reports, notes, holidays, leaves
-from models.sheets import init_sheets, get_datastore_info, SettingsSheet
+from routers import auth, employees, attendance, settings, reports, notes, holidays, leaves, iclock, payroll
+from models.sheets import init_sheets, get_datastore_info
 from models.apps_script_client import AppsScriptError
+
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -31,8 +34,9 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
             status_code=503,
             content={
                 "detail": (
-                    "Google Sheets API quota exceeded. "
-                    "Remove GOOGLE_SHEETS_CREDS_B64 from Vercel and use APPS_SCRIPT_URL + APPS_SCRIPT_SECRET."
+                    "Google Sheets API quota exceeded (too many requests). "
+                    "Wait a minute and try again. If this keeps happening, "
+                    "slow down sync jobs or raise the Sheets API quota in Google Cloud."
                 )
             },
         )
@@ -54,19 +58,19 @@ app.include_router(reports.router,    prefix="/api/reports",    tags=["reports"]
 app.include_router(notes.router,      prefix="/api/notes",      tags=["notes"])
 app.include_router(holidays.router,   prefix="/api/holidays",   tags=["holidays"])
 app.include_router(leaves.router,     prefix="/api/leaves",     tags=["leaves"])
+app.include_router(payroll.router,    prefix="/api/payroll",    tags=["payroll"])
+app.include_router(iclock.router,     prefix="/api",            tags=["iclock"])
+# Face scanner devices push to /iclock/* (no /api prefix) per ZKTeco ADMS default
+app.include_router(iclock.router,     prefix="",                tags=["iclock-device"])
 
 @app.get("/api/health")
 def health():
     info = get_datastore_info()
     sheet_id = info.get("spreadsheet_id")
     connected = info.get("type") in ("google_sheets", "apps_script") and not info.get("connection_error")
-    if connected:
-        s = SettingsSheet.get_all()
-        timestamp = now_iso(s)
-        timezone = s.get("timezone", "Asia/Kolkata")
-    else:
-        timestamp = now_iso({})
-        timezone = "Asia/Kolkata"
+    # Avoid a Sheets read on every health poll (was blowing API quota).
+    timestamp = now_iso({})
+    timezone = "Asia/Kolkata"
     return {
         "status": "ok" if connected else "degraded",
         "timestamp": timestamp,
@@ -74,8 +78,8 @@ def health():
         **info,
         "spreadsheet_url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit" if sheet_id else None,
         "setup_hint": (
-            "Deploy Apps Script from apps-script/ and set APPS_SCRIPT_URL + APPS_SCRIPT_SECRET on Vercel. "
-            "Then delete GOOGLE_SHEETS_CREDS_B64."
+            "Place service_account.json on the VPS (or set GOOGLE_SHEETS_CREDS_B64) "
+            "and share the spreadsheet with the service account as Editor."
             if info.get("type") == "disconnected" and not info.get("connection_error")
             else (
                 f"Apps Script error: {info.get('connection_error')}"
@@ -84,7 +88,7 @@ def health():
                     f"Share your spreadsheet with {info.get('service_account_email')} as Editor"
                     if info.get("connection_error") and info.get("service_account_email")
                     else (
-                        "Set APPS_SCRIPT_URL + APPS_SCRIPT_SECRET on Vercel (deploy apps-script/ to Google Sheets)"
+                        f"Sheets connection error: {info.get('connection_error')}"
                         if info.get("connection_error")
                         else None
                     )
@@ -92,3 +96,16 @@ def health():
             )
         ),
     }
+
+# Serve built React app (VPS / local production)
+if FRONTEND_DIST.is_dir():
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def spa_fallback(full_path: str):
+        if full_path.startswith("api/") or full_path.startswith("iclock"):
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        file_path = FRONTEND_DIST / full_path
+        if full_path and file_path.is_file():
+            return FileResponse(file_path)
+        return FileResponse(FRONTEND_DIST / "index.html")

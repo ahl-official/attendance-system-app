@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { api } from '../../utils/api'
-import { format, getDaysInMonth, startOfMonth, getDay, parseISO, isAfter } from 'date-fns'
-import { formatLocalTime, localDateKey, hoursBetween, nowIST, isTodayIST } from '../../utils/datetime'
-import { isWeekOff, overtimeHours, shiftDurationHours } from '../../utils/shift'
+import { format, getDaysInMonth, startOfMonth, getDay, isAfter } from 'date-fns'
+import { formatLocalTime, nowIST, isTodayIST } from '../../utils/datetime'
+import { cleanedDayMap, sumCleanedHours } from '../../utils/attendanceClean'
+import { isWeekOff, shiftDurationHours } from '../../utils/shift'
 import { latePolicyLabel, lateStatusLabel } from '../../utils/late'
 import LeaveApply from '../../components/LeaveApply'
 
@@ -11,21 +12,14 @@ const DAY_LABELS = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
 function buildCalendarData(year, month, punches, settings, lateDays = {}, holidayDays = {}) {
   const days = getDaysInMonth(new Date(year, month - 1))
   const firstDay = getDay(startOfMonth(new Date(year, month - 1)))
-
-  const dayMap = {}
-  for (const p of punches) {
-    const d = localDateKey(p.timestamp)
-    if (!d) continue
-    if (!dayMap[d]) dayMap[d] = { in: null, out: null }
-    if (p.punch_type === 'in' && !dayMap[d].in) dayMap[d].in = p.timestamp
-    if (p.punch_type === 'out') dayMap[d].out = p.timestamp
-  }
+  const dayMap = cleanedDayMap(punches, settings)
 
   const cells = []
   for (let i = 0; i < firstDay; i++) cells.push(null)
   for (let d = 1; d <= days; d++) {
     const key = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`
-    const dayData = dayMap[key] || null
+    const cleaned = dayMap[key] || null
+    const dayData = cleaned ? { in: cleaned.in, out: cleaned.out } : null
     const date = new Date(year, month - 1, d)
     const weekOff = isWeekOff(date, settings)
     const future = isAfter(date, nowIST()) && !isTodayIST(date)
@@ -40,38 +34,13 @@ function buildCalendarData(year, month, punches, settings, lateDays = {}, holida
     else if (weekOff) status = 'weekend'
     else if (dayData?.in) {
       status = 'present'
-      if (dayData.in && dayData.out) {
-        const h = hoursBetween(dayData.in, dayData.out)
-        ot = overtimeHours(h, settings)
-      }
+      ot = cleaned?.overtime || 0
     }
     else if (!future && !weekOff) status = 'absent'
 
     cells.push({ day: d, key, status, data: dayData, isToday: isTodayIST(date), overtime: ot, late, holiday })
   }
   return cells
-}
-
-function sumDayHours(punches, settings) {
-  let totalHours = 0
-  let totalOT = 0
-  const seenDays = new Set()
-  for (const p of punches) {
-    const d = localDateKey(p.timestamp)
-    if (!d || seenDays.has(d)) continue
-    seenDays.add(d)
-    const dayGroup = punches.filter(x => localDateKey(x.timestamp) === d)
-    const inP = dayGroup.find(x => x.punch_type === 'in')
-    const outP = dayGroup.find(x => x.punch_type === 'out')
-    if (inP && outP) {
-      const h = hoursBetween(inP.timestamp, outP.timestamp)
-      if (h != null) {
-        totalHours += h
-        totalOT += overtimeHours(h, settings)
-      }
-    }
-  }
-  return { totalHours, totalOT }
 }
 
 export default function MyAttendance() {
@@ -107,8 +76,9 @@ export default function MyAttendance() {
   useEffect(() => { load() }, [load])
 
   const cells = buildCalendarData(year, month, punches, settings, lateSummary?.days || {}, holidayDays)
-  const { totalHours, totalOT } = sumDayHours(punches, settings)
+  const { totalHours, totalOT } = sumCleanedHours(punches, settings)
   const shiftHrs = shiftDurationHours(settings)
+  const cleaned = useMemo(() => cleanedDayMap(punches, settings), [punches, settings])
 
   const present = cells.filter(c => c?.status === 'present').length
   const absent = cells.filter(c => c?.status === 'absent').length
@@ -124,12 +94,12 @@ export default function MyAttendance() {
   const formatTime = (iso) => formatLocalTime(iso)
 
   const selectedCell = selected ? cells.find(c => c?.key === selected) : null
-  const selectedPunches = selected ? punches.filter(p => localDateKey(p.timestamp) === selected) : []
-  const selectedIn = selectedPunches.find(p => p.punch_type === 'in')
-  const selectedOut = selectedPunches.find(p => p.punch_type === 'out')
-  const selectedHoursNum = selectedIn && selectedOut ? hoursBetween(selectedIn.timestamp, selectedOut.timestamp) : null
+  const selectedDay = selected ? cleaned[selected] : null
+  const selectedIn = selectedDay?.punchIn || null
+  const selectedOut = selectedDay?.punchOut || null
+  const selectedHoursNum = selectedDay?.hours ?? null
   const selectedHours = selectedHoursNum != null ? selectedHoursNum.toFixed(1) : null
-  const selectedOT = selectedHoursNum != null ? overtimeHours(selectedHoursNum, settings).toFixed(1) : null
+  const selectedOT = selectedDay?.overtime != null ? selectedDay.overtime.toFixed(1) : null
 
   return (
     <div className="screen-content fade-in">

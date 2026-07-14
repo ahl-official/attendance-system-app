@@ -16,6 +16,7 @@ BRANCH_RULE_KEYS = (
     "late_policy_type",
     "late_grace_minutes",
     "late_monthly_allowance",
+    "attendance_mode",
 )
 
 DEFAULT_BACK_OFFICE_RULES = {
@@ -31,6 +32,7 @@ DEFAULT_BACK_OFFICE_RULES = {
     "late_policy_type": "office",
     "late_grace_minutes": "15",
     "late_monthly_allowance": "6",
+    "attendance_mode": "mobile",
 }
 
 DEFAULT_SALON_RULES = {
@@ -46,6 +48,7 @@ DEFAULT_SALON_RULES = {
     "late_policy_type": "salon",
     "late_grace_minutes": "0",
     "late_monthly_allowance": "0",
+    "attendance_mode": "scanner",
 }
 
 BRANCH_PRESETS = {

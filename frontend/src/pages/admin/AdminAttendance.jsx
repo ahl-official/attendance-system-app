@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { api } from '../../utils/api'
 import { format, parseISO } from 'date-fns'
 import { formatLocalTime, todayIST } from '../../utils/datetime'
+import { cleanAdminDayRows } from '../../utils/attendanceClean'
 import { useToast } from '../../context/ToastContext'
 
 export default function AdminAttendance() {
@@ -13,6 +14,7 @@ export default function AdminAttendance() {
   const [branchFilter, setBranchFilter] = useState('')
   const [departments, setDepartments] = useState([])
   const [branches, setBranches] = useState([])
+  const [showAll, setShowAll] = useState(false)
   const toast = useToast()
 
   useEffect(() => {
@@ -27,20 +29,29 @@ export default function AdminAttendance() {
       if (deptFilter) params.department = deptFilter
       if (branchFilter) params.branch = branchFilter
       const data = await api.attendanceByDate(date, params)
-      setRows(data)
+      setRows(Array.isArray(data) ? data : [])
     } catch (e) {
-      toast('Failed to load attendance', 'error')
+      toast(e.message || 'Failed to load attendance', 'error')
     }
     setLoading(false)
-  }, [date, deptFilter, branchFilter])
+  }, [date, deptFilter, branchFilter, toast])
 
   useEffect(() => { load() }, [load])
 
+  // Auto-refresh today's attendance while admin page is open (keep light for Sheets quota)
+  useEffect(() => {
+    if (date !== today) return
+    const interval = setInterval(load, 15000)
+    return () => clearInterval(interval)
+  }, [date, today, load])
+
+  const displayRows = useMemo(() => cleanAdminDayRows(rows, { showAll }), [rows, showAll])
   const present = rows.filter(r => r.status === 'Present').length
   const absent = rows.filter(r => r.status === 'Absent').length
   const notOut = rows.filter(r => r.status === 'Not Punched Out').length
   const weekOff = rows.filter(r => r.status === 'Week Off').length
   const totalOT = rows.reduce((sum, r) => sum + (r.overtime_hours || 0), 0)
+  const hiddenCount = rows.length - displayRows.length
 
   const formatTime = (iso) => formatLocalTime(iso)
 
@@ -71,6 +82,30 @@ export default function AdminAttendance() {
           <option value="">All Branches</option>
           {branches.map(b => <option key={b.id} value={b.name}>{b.name}</option>)}
         </select>
+      </div>
+
+      <div className="card mb-16" style={{ padding: 12 }}>
+        <p style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Import AiFace scanner CSV</p>
+        <p style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 10 }}>
+          From AiFace software: Report → Log Info → Save logs as CSV
+        </p>
+        <input
+          type="file"
+          accept=".csv,text/csv"
+          onChange={async (e) => {
+            const file = e.target.files?.[0]
+            if (!file) return
+            try {
+              const text = await file.text()
+              const result = await api.importScannerCsvAdmin(text)
+              toast(`Imported ${result.count} scan${result.count === 1 ? '' : 's'} to Google Sheet`, 'success')
+              load()
+            } catch (err) {
+              toast(err.message, 'error')
+            }
+            e.target.value = ''
+          }}
+        />
       </div>
 
       {/* Summary */}
@@ -109,11 +144,34 @@ export default function AdminAttendance() {
         <div style={{ textAlign: 'center', padding: 40 }}>
           <div className="spinner" style={{ margin: '0 auto' }} />
         </div>
-      ) : rows.length === 0 ? (
-        <div className="empty-state"><p>No data for this date</p></div>
+      ) : displayRows.length === 0 ? (
+        <div className="empty-state">
+          <p>{rows.length ? 'No punches for this date' : 'No data for this date'}</p>
+          {hiddenCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowAll(true)}
+              style={{ marginTop: 12, color: 'var(--accent)', fontSize: 13, fontWeight: 600 }}
+            >
+              Show {hiddenCount} absent / week-off
+            </button>
+          )}
+        </div>
       ) : (
         <div>
-          {rows.map(row => {
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              Showing {displayRows.length} of {rows.length} · first in / last out
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowAll((v) => !v)}
+              style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)' }}
+            >
+              {showAll ? 'Hide absent / week-off' : `Show all (${hiddenCount} hidden)`}
+            </button>
+          </div>
+          {displayRows.map(row => {
             const initials = row.name.split(' ').map(w => w[0]).join('').toUpperCase().slice(0, 2)
             const statusColor = row.status === 'Present' ? 'var(--accent)' : row.status === 'Absent' ? 'var(--accent-red)' : row.status === 'Holiday' ? '#6FA8FF' : row.status === 'Week Off' ? 'var(--text-muted)' : '#FFA500'
             return (
@@ -122,7 +180,12 @@ export default function AdminAttendance() {
                   <div className="avatar avatar-sm">{initials}</div>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <p style={{ fontWeight: 600, fontSize: 14 }}>{row.name}</p>
-                    <p style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{row.designation || '--'} · {row.department_name || '--'}</p>
+                    <p style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                      {row.designation || '--'} · {row.department_name || '--'}
+                      {row.punch_source === 'scanner' && (
+                        <span style={{ marginLeft: 6, color: 'var(--accent)', fontWeight: 600 }}>· Scanner</span>
+                      )}
+                    </p>
                   </div>
                   <span style={{
                     fontSize: 11, fontWeight: 700, color: statusColor,

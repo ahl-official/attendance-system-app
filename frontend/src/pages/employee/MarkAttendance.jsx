@@ -34,7 +34,9 @@ export default function MarkAttendance() {
   const toast = useToast()
   const [location, setLocation] = useState(null)
   const [locError, setLocError] = useState(null)
-  const [locLoading, setLocLoading] = useState(true)
+  const [locLoading, setLocLoading] = useState(false)
+  const [locPromptOpen, setLocPromptOpen] = useState(false)
+  const [locDenied, setLocDenied] = useState(false)
   const [todayStatus, setTodayStatus] = useState(null)
   const [punching, setPunching] = useState(false)
   const [todayNote, setTodayNote] = useState(null)
@@ -47,7 +49,6 @@ export default function MarkAttendance() {
   const accuracyCircleRef = useRef(null)
   const radiusCircleRef = useRef(null)
   const watchIdRef = useRef(null)
-  const isLocalhost = ['localhost', '127.0.0.1'].includes(window.location.hostname)
 
   const loadTodayStatus = useCallback(async () => {
     try {
@@ -75,6 +76,24 @@ export default function MarkAttendance() {
     loadNote()
     loadSettings()
   }, [loadTodayStatus, loadNote, loadSettings])
+
+  // Scanner punches happen on device — poll so the UI updates without manual refresh
+  useEffect(() => {
+    const isScanner =
+      settings?.attendance_mode === 'scanner' ||
+      todayStatus?.attendance_mode === 'scanner'
+    if (!isScanner) return
+
+    const interval = setInterval(loadTodayStatus, 15000)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') loadTodayStatus()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [settings?.attendance_mode, todayStatus?.attendance_mode, loadTodayStatus])
 
   useEffect(() => {
     const timer = setInterval(() => setNow(nowIST()), 1000)
@@ -108,10 +127,12 @@ export default function MarkAttendance() {
   }, [])
 
   const startLocationWatch = useCallback(() => {
+    setLocPromptOpen(false)
     setLocLoading(true)
     setLocError(null)
+    setLocDenied(false)
     if (!navigator.geolocation) {
-      setLocError('Geolocation not supported')
+      setLocError('Geolocation not supported on this browser')
       setLocLoading(false)
       return
     }
@@ -121,62 +142,63 @@ export default function MarkAttendance() {
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
         const loc = applyPosition(pos, setLocation, setLocError, setLocLoading)
-        if (loc) updateMapLayers(loc)
+        if (loc) {
+          setLocDenied(false)
+          updateMapLayers(loc)
+        }
       },
       (err) => {
+        const denied = err.code === 1
+        setLocDenied(denied)
         setLocError(
-          err.code === 1
-            ? 'Location permission denied. Allow location access in browser settings.'
-            : 'Could not get location. Move outdoors or refresh and try again.'
+          denied
+            ? 'Location permission denied. Tap Allow again, or enable Location in browser settings for this site.'
+            : 'Could not get location. Move outdoors or try again.'
         )
         setLocLoading(false)
+        if (denied) setLocPromptOpen(true)
       },
       { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 }
     )
   }, [updateMapLayers])
 
   const getLocation = useCallback(() => {
+    setLocPromptOpen(false)
     setLocLoading(true)
     setLocError(null)
+    setLocDenied(false)
     if (!navigator.geolocation) {
-      setLocError('Geolocation not supported')
+      setLocError('Geolocation not supported on this browser')
       setLocLoading(false)
       return
     }
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         const loc = applyPosition(pos, setLocation, setLocError, setLocLoading)
-        if (loc) updateMapLayers(loc)
+        if (loc) {
+          setLocDenied(false)
+          updateMapLayers(loc)
+        }
       },
       (err) => {
+        const denied = err.code === 1
+        setLocDenied(denied)
         setLocError(
-          err.code === 1
-            ? 'Location permission denied. Allow location access in browser settings.'
-            : 'Could not get location. Move outdoors or refresh and try again.'
+          denied
+            ? 'Location permission denied. Tap Allow again, or enable Location in browser settings for this site.'
+            : 'Could not get location. Move outdoors or try again.'
         )
         setLocLoading(false)
+        if (denied) setLocPromptOpen(true)
       },
       { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 }
     )
   }, [updateMapLayers])
 
-  const useOfficeLocation = useCallback(() => {
-    if (!settings) return
-    const loc = {
-      lat: Number(settings.office_lat),
-      lng: Number(settings.office_lng),
-      accuracy: 1,
-      isMock: false,
-      isTestLocation: true,
-    }
-    setLocation(loc)
-    setLocError(null)
-    setLocLoading(false)
-    updateMapLayers(loc)
-    toast('Using office location for local testing', 'info')
-  }, [settings, toast, updateMapLayers])
-
   useEffect(() => {
+    // Wait for branch settings so scanner-mode users never hit the GPS permission wall
+    if (!settings) return
+    if (settings.attendance_mode === 'scanner') return
     if (!mapRef.current || mapInstanceRef.current) return
 
     const loadLeaflet = () => {
@@ -194,7 +216,10 @@ export default function MarkAttendance() {
     loadLeaflet().then((L) => {
       if (cancelled || !mapRef.current || mapInstanceRef.current) return
 
-      const center = [DEFAULT_OFFICE.lat, DEFAULT_OFFICE.lng]
+      const center = [
+        Number(settings.office_lat) || DEFAULT_OFFICE.lat,
+        Number(settings.office_lng) || DEFAULT_OFFICE.lng,
+      ]
       const map = L.map(mapRef.current, {
         zoomControl: false,
         attributionControl: true,
@@ -225,7 +250,37 @@ export default function MarkAttendance() {
       officeMarkerRef.current = L.marker(center, { icon: officeIcon }).addTo(map)
       mapInstanceRef.current = map
 
-      startLocationWatch()
+      if (!window.isSecureContext) {
+        setLocDenied(true)
+        setLocPromptOpen(true)
+        setLocLoading(false)
+        return
+      }
+
+      // Ask via popup first (user gesture → browser permission prompt)
+      if (navigator.permissions?.query) {
+        navigator.permissions.query({ name: 'geolocation' }).then((status) => {
+          if (cancelled) return
+          if (status.state === 'granted') {
+            startLocationWatch()
+          } else if (status.state === 'denied') {
+            setLocDenied(true)
+            setLocPromptOpen(true)
+            setLocLoading(false)
+          } else {
+            setLocPromptOpen(true)
+            setLocLoading(false)
+          }
+        }).catch(() => {
+          if (!cancelled) {
+            setLocPromptOpen(true)
+            setLocLoading(false)
+          }
+        })
+      } else {
+        setLocPromptOpen(true)
+        setLocLoading(false)
+      }
     })
 
     return () => {
@@ -242,7 +297,7 @@ export default function MarkAttendance() {
         radiusCircleRef.current = null
       }
     }
-  }, [])
+  }, [settings, startLocationWatch])
 
   useEffect(() => {
     if (!settings || !mapInstanceRef.current) return
@@ -330,8 +385,191 @@ export default function MarkAttendance() {
     : false
   const canPunch = location && !location.isMock && withinGeofence
 
+  const scannerMode =
+    settings?.attendance_mode === 'scanner' ||
+    todayStatus?.attendance_mode === 'scanner'
+
+  if (!settings) {
+    return (
+      <div className="screen-content fade-in" style={{ display: 'flex', justifyContent: 'center', paddingTop: 80 }}>
+        <div className="spinner" />
+      </div>
+    )
+  }
+
+  if (scannerMode) {
+    return (
+      <div className="screen-content fade-in">
+        <div style={{ marginBottom: 20 }}>
+          <p style={{ fontSize: 12, color: 'var(--text-secondary)', letterSpacing: 0.5 }}>
+            {format(now, 'EEEE, d MMMM yyyy')} · {format(now, 'hh:mm:ss a')} IST
+          </p>
+          <h1 style={{ fontSize: 24, fontWeight: 800, letterSpacing: -0.5, marginTop: 4 }}>
+            {settings?.company_name || 'Salon'}
+          </h1>
+          <p style={{ fontSize: 14, color: 'var(--text-secondary)', marginTop: 2 }}>
+            {user?.name}
+            <span style={{ marginLeft: 8, color: 'var(--accent)', fontWeight: 600 }}>· Salon</span>
+          </p>
+        </div>
+
+        <div className="card mb-16" style={{ textAlign: 'center', padding: '28px 20px' }}>
+          <div style={{
+            width: 72, height: 72, borderRadius: '50%', margin: '0 auto 16px',
+            background: 'var(--accent-dim)', border: '2px solid var(--accent)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+          }}>
+            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="1.5" strokeLinecap="round">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+              <circle cx="12" cy="7" r="4"/>
+            </svg>
+          </div>
+          <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>Face Scanner Attendance</h2>
+          <p style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+            Salon attendance is recorded automatically when you scan at the entrance.
+            No mobile GPS punch is needed.
+          </p>
+        </div>
+
+        {(punchInTime || punchOutTime) ? (
+          <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+            <div style={{ flex: 1, background: 'var(--card)', border: '1px solid var(--border)', borderRadius: 10, padding: 12, textAlign: 'center' }}>
+              <p style={{ fontSize: 10, color: 'var(--text-secondary)', marginBottom: 4, textTransform: 'uppercase' }}>Scan In</p>
+              <p style={{ fontSize: 16, fontWeight: 700, color: 'var(--accent)' }}>{formatLocalTime(punchInTime)}</p>
+            </div>
+            <div style={{ flex: 1, background: 'var(--card)', border: '1px solid var(--border)', borderRadius: 10, padding: 12, textAlign: 'center' }}>
+              <p style={{ fontSize: 10, color: 'var(--text-secondary)', marginBottom: 4, textTransform: 'uppercase' }}>Scan Out</p>
+              <p style={{ fontSize: 16, fontWeight: 700, color: punchOutTime ? 'var(--accent-red)' : 'var(--text-muted)' }}>
+                {formatLocalTime(punchOutTime)}
+              </p>
+            </div>
+            {hoursWorked && (
+              <div style={{ flex: 1, background: 'var(--card)', border: '1px solid var(--border)', borderRadius: 10, padding: 12, textAlign: 'center' }}>
+                <p style={{ fontSize: 10, color: 'var(--text-secondary)', marginBottom: 4, textTransform: 'uppercase' }}>Hours</p>
+                <p style={{ fontSize: 16, fontWeight: 700 }}>{hoursWorked}h</p>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="card mb-16" style={{ padding: 16, textAlign: 'center' }}>
+            <p style={{ fontSize: 14, color: 'var(--text-secondary)' }}>
+              {punchedIn ? 'You are marked in. Scan out at the scanner when leaving.' : 'No scan recorded today yet. Use the face scanner at the salon entrance.'}
+            </p>
+          </div>
+        )}
+
+        {todayStatus?.late?.is_late && (
+          <div className="card mb-16" style={{
+            padding: 12,
+            borderColor: todayStatus.late.half_day_deduction ? 'var(--accent-red)' : '#FFA500',
+            background: todayStatus.late.half_day_deduction ? 'rgba(255,68,68,0.08)' : 'rgba(255,165,0,0.08)',
+          }}>
+            <p style={{ fontSize: 13, fontWeight: 600, color: todayStatus.late.half_day_deduction ? 'var(--accent-red)' : '#FFA500' }}>
+              {lateStatusLabel(todayStatus.late)}
+            </p>
+          </div>
+        )}
+
+        <p style={{ fontSize: 12, color: 'var(--text-muted)', textAlign: 'center' }}>
+          View full history in the <strong>My Record</strong> tab below.
+        </p>
+
+        {todayNote && (
+          <div className="card mt-16" style={{ padding: 14 }}>
+            <p style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>Today&apos;s Office Note</p>
+            <p style={{ fontSize: 14 }}>{todayNote.content}</p>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   return (
     <div className="screen-content fade-in">
+      {locPromptOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="loc-prompt-title"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 5000,
+            background: 'rgba(0,0,0,0.72)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 24,
+          }}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: 360,
+              background: 'var(--card)',
+              border: '1px solid var(--border)',
+              borderRadius: 16,
+              padding: '24px 20px',
+              boxShadow: '0 16px 48px rgba(0,0,0,0.5)',
+            }}
+          >
+            <div style={{
+              width: 56, height: 56, borderRadius: 16, margin: '0 auto 16px',
+              background: 'var(--accent-dim)', border: '1px solid var(--accent)',
+              display: 'flex', alignItems: 'center', justifyContent: 'center',
+            }}>
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/>
+                <circle cx="12" cy="10" r="3"/>
+              </svg>
+            </div>
+            <h2 id="loc-prompt-title" style={{ fontSize: 18, fontWeight: 800, textAlign: 'center', marginBottom: 8 }}>
+              {locDenied ? 'Location blocked' : 'Allow location access'}
+            </h2>
+            <p style={{ fontSize: 13, color: 'var(--text-secondary)', textAlign: 'center', lineHeight: 1.5, marginBottom: 20 }}>
+              {locDenied
+                ? (window.isSecureContext
+                  ? 'Chrome blocked Location. Fix phone + site permission below — Site settings on the old http://…:8002 page will never work.'
+                  : 'Chrome locks Location on plain HTTP. Leave that Site settings page and open the HTTPS link.')
+                : 'We need your GPS location to confirm you are at the office before you can punch in or out.'}
+            </p>
+            {!window.isSecureContext && (
+              <a
+                href="https://103.204.169.245.sslip.io"
+                style={{
+                  display: 'block',
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: 'var(--accent)',
+                  textAlign: 'center',
+                  marginBottom: 16,
+                  wordBreak: 'break-all',
+                  textDecoration: 'underline',
+                }}
+              >
+                Open https://103.204.169.245.sslip.io
+              </a>
+            )}
+            <button
+              className="btn btn-primary"
+              onClick={startLocationWatch}
+              disabled={!window.isSecureContext}
+              style={{ width: '100%', height: 48, borderRadius: 12, fontSize: 15, fontWeight: 700, opacity: window.isSecureContext ? 1 : 0.5 }}
+            >
+              {locDenied ? 'Try again' : 'Allow location'}
+            </button>
+            {locDenied && window.isSecureContext && (
+              <ol style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 14, paddingLeft: 18, lineHeight: 1.55 }}>
+                <li>Phone Settings → Location → On</li>
+                <li>Phone Settings → Apps → Chrome → Permissions → Location → Allow</li>
+                <li>On this HTTPS page only: lock icon → Site settings → Location → Allow (or Reset permissions)</li>
+                <li>Reload, then tap Try again</li>
+              </ol>
+            )}
+          </div>
+        </div>
+      )}
+
       <div style={{ marginBottom: 20 }}>
         <p style={{ fontSize: 12, color: 'var(--text-secondary)', letterSpacing: 0.5 }}>
           {format(now, 'EEEE, d MMMM yyyy')} · {format(now, 'hh:mm:ss a')} IST
@@ -363,7 +601,7 @@ export default function MarkAttendance() {
             </div>
           </div>
         )}
-        {locError && (
+        {locError && !locPromptOpen && (
           <div style={{
             position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center',
             justifyContent: 'center', background: 'rgba(10,10,10,0.9)', borderRadius: 'var(--radius)', zIndex: 1000, padding: 16
@@ -372,23 +610,30 @@ export default function MarkAttendance() {
               <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
             </svg>
             <p style={{ fontSize: 13, color: 'var(--text-secondary)', textAlign: 'center', marginTop: 8 }}>{locError}</p>
-            {isLocalhost && settings && (
-              <button
-                onClick={useOfficeLocation}
-                style={{
-                  marginTop: 12,
-                  padding: '9px 12px',
-                  borderRadius: 8,
-                  background: 'var(--accent-dim)',
-                  border: '1px solid var(--accent)',
-                  color: 'var(--accent)',
-                  fontSize: 12,
-                  fontWeight: 700
-                }}
-              >
-                Use Office Location (dev only)
-              </button>
-            )}
+            <button
+              className="btn btn-primary"
+              onClick={() => { setLocPromptOpen(true); setLocDenied(true) }}
+              style={{ marginTop: 12, height: 40, padding: '0 16px', borderRadius: 10, fontSize: 13 }}
+            >
+              Allow location
+            </button>
+          </div>
+        )}
+        {!locLoading && !location && !locError && !locPromptOpen && (
+          <div style={{
+            position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center',
+            justifyContent: 'center', background: 'rgba(10,10,10,0.75)', borderRadius: 'var(--radius)', zIndex: 1000, padding: 16
+          }}>
+            <p style={{ fontSize: 13, color: 'var(--text-secondary)', textAlign: 'center', marginBottom: 12 }}>
+              Location is required to punch in
+            </p>
+            <button
+              className="btn btn-primary"
+              onClick={() => setLocPromptOpen(true)}
+              style={{ height: 40, padding: '0 16px', borderRadius: 10, fontSize: 13 }}
+            >
+              Allow location
+            </button>
           </div>
         )}
         <button

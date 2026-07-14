@@ -1,0 +1,52 @@
+2026-07-13T05:37:56Z INF Thank you for trying Cloudflare Tunnel. Doing so, without a Cloudflare account, is a quick way to experiment and try it out. However, be aware that these account-less Tunnels have no uptime guarantee, are subject to the Cloudflare Online Services Terms of Use (https://www.cloudflare.com/website-terms/), and Cloudflare reserves the right to investigate your use of Tunnels for violations of such terms. If you intend to use Tunnels in production you should use a pre-created named tunnel by following: https://developers.cloudflare.com/cloudflare-one/connections/connect-apps
+2026-07-13T05:37:56Z INF Requesting new quick Tunnel on trycloudflare.com...
+2026-07-13T05:38:02Z INF +--------------------------------------------------------------------------------------------+
+2026-07-13T05:38:02Z INF |  Your quick Tunnel has been created! Visit it at (it may take some time to be reachable):  |
+2026-07-13T05:38:02Z INF |  https://earnings-disc-magnetic-headers.trycloudflare.com                                  |
+2026-07-13T05:38:02Z INF +--------------------------------------------------------------------------------------------+
+2026-07-13T05:38:02Z INF Cannot determine default configuration path. No file [config.yml config.yaml] in [~/.cloudflared ~/.cloudflare-warp ~/cloudflare-warp]
+2026-07-13T05:38:02Z INF Version 2026.7.1 (Checksum ccb0756de288d3c2c076d19764ca53e0849a10f2dd9c23f8656ac42bdeb45001)
+2026-07-13T05:38:02Z INF GOOS: windows, GOVersion: go1.26.4, GoArch: amd64
+2026-07-13T05:38:02Z INF Settings: map[ha-connections:1 no-autoupdate:true p:http2 protocol:http2 url:http://192.168.5.229:80]
+2026-07-13T05:38:02Z INF cloudflared will not automatically update on Windows systems.
+2026-07-13T05:38:02Z INF Generated Connector ID: aa2f5033-bd02-4815-a5e1-5789c0a3cf09
+2026-07-13T05:38:02Z INF Initial protocol http2
+2026-07-13T05:38:02Z INF ICMP proxy will use 192.168.5.198 as source for IPv4
+2026-07-13T05:38:02Z INF ICMP proxy will use fe80::e3ba:fa9c:191b:c303 in zone Wi-Fi as source for IPv6
+2026-07-13T05:38:02Z INF cloudflared does not support loading the system root certificate pool on Windows. Please use --origin-ca-pool <PATH> to specify the path to the certificate pool
+2026-07-13T05:38:02Z INF ICMP proxy will use 192.168.5.198 as source for IPv4
+2026-07-13T05:38:02Z INF Tunnel connection curve preferences: [X25519MLKEM768 CurveID(65074) CurveP256] connIndex=0 event=0 ip=198.41.192.107
+2026-07-13T05:38:02Z INF ICMP proxy will use fe80::e3ba:fa9c:191b:c303 in zone Wi-Fi as source for IPv6
+2026-07-13T05:38:02Z INF Starting metrics server on 127.0.0.1:20241/metrics
+2026-07-13T05:38:02Z INF +--------------------------------------------------------------------------------------+
+2026-07-13T05:38:02Z INF |                               CONNECTIVITY PRE-CHECKS                                |
+2026-07-13T05:38:02Z INF +--------------------------------------------------------------------------------------+
+2026-07-13T05:38:02Z INF |  COMPONENT         TARGET                     STATUS  DETAILS                        |
+2026-07-13T05:38:02Z INF |  DNS Resolution    region1.v2.argotunnel.com  PASS    DNS Resolved successfully      |
+2026-07-13T05:38:02Z INF |  DNS Resolution    region2.v2.argotunnel.com  PASS    DNS Resolved successfully      |
+2026-07-13T05:38:02Z INF |  UDP Connectivity  region1.v2.argotunnel.com  PASS    QUIC connection successful     |
+2026-07-13T05:38:02Z INF |  UDP Connectivity  region2.v2.argotunnel.com  PASS    QUIC connection successful     |
+2026-07-13T05:38:02Z INF |  TCP Connectivity  region1.v2.argotunnel.com  PASS    HTTP/2 connection successful   |
+2026-07-13T05:38:02Z INF |  TCP Connectivity  region2.v2.argotunnel.com  PASS    HTTP/2 connection successful   |
+2026-07-13T05:38:02Z INF |  Cloudflare API    api.cloudflare.com:443     PASS    API is reachable               |
+2026-07-13T05:38:02Z INF |                                                                                      |
+2026-07-13T05:38:02Z INF |  SUMMARY: Environment is healthy. cloudflared will use 'http2' as primary protocol.  |
+2026-07-13T05:38:02Z INF +--------------------------------------------------------------------------------------+
+2026-07-13T05:38:02Z INF precheck component="DNS Resolution" details="DNS Resolved successfully" run_id=e674c656-c9b6-4170-9848-cfd8fe8ce2ee status=pass target=region1.v2.argotunnel.com
+2026-07-13T05:38:02Z INF precheck component="DNS Resolution" details="DNS Resolved successfully" run_id=e674c656-c9b6-4170-9848-cfd8fe8ce2ee status=pass target=region2.v2.argotunnel.com
+2026-07-13T05:38:02Z INF precheck component="UDP Connectivity" details="QUIC connection successful" run_id=e674c656-c9b6-4170-9848-cfd8fe8ce2ee status=pass target=region1.v2.argotunnel.com
+2026-07-13T05:38:02Z INF precheck component="UDP Connectivity" details="QUIC connection successful" run_id=e674c656-c9b6-4170-9848-cfd8fe8ce2ee status=pass target=region2.v2.argotunnel.com
+2026-07-13T05:38:02Z INF precheck component="TCP Connectivity" details="HTTP/2 connection successful" run_id=e674c656-c9b6-4170-9848-cfd8fe8ce2ee status=pass target=region1.v2.argotunnel.com
+2026-07-13T05:38:02Z INF precheck component="TCP Connectivity" details="HTTP/2 connection successful" run_id=e674c656-c9b6-4170-9848-cfd8fe8ce2ee status=pass target=region2.v2.argotunnel.com
+2026-07-13T05:38:02Z INF precheck component="Cloudflare API" details="API is reachable" run_id=e674c656-c9b6-4170-9848-cfd8fe8ce2ee status=pass target=api.cloudflare.com:443
+2026-07-13T05:38:02Z INF precheck complete hard_fail=false run_id=e674c656-c9b6-4170-9848-cfd8fe8ce2ee suggested_protocol=http2
+2026-07-13T05:38:03Z INF Registered tunnel connection connIndex=0 connection=1e18efee-d5ce-4500-be68-e95f0dc1522f event=0 ip=198.41.192.107 location=bom03 protocol=http2
+2026-07-13T06:26:24Z ERR  error="Unable to reach the origin service. The service may be down or it may not be responding to traffic from cloudflared: read tcp 192.168.5.198:54124->192.168.5.229:80: wsarecv: An existing connection was forcibly closed by the remote host." connIndex=0 event=1 ingressRule=0 originService=http://192.168.5.229:80
+2026-07-13T06:26:24Z ERR failed to serve incoming request error="Failed to proxy HTTP: Unable to reach the origin service. The service may be down or it may not be responding to traffic from cloudflared: read tcp 192.168.5.198:54124->192.168.5.229:80: wsarecv: An existing connection was forcibly closed by the remote host."
+2026-07-13T11:53:28Z INF Initiating graceful shutdown due to signal terminated ...
+2026-07-13T11:53:28Z INF Unregistered tunnel connection connIndex=0 event=0 ip=198.41.192.107
+2026-07-13T11:53:28Z INF Retrying connection in up to 1s connIndex=0 event=0 ip=198.41.192.107
+2026-07-13T11:53:28Z ERR Connection terminated connIndex=0
+2026-07-13T11:53:28Z ERR no more connections active and exiting
+2026-07-13T11:53:28Z INF Tunnel server stopped
+2026-07-13T11:53:28Z INF Metrics server stopped

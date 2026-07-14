@@ -25,10 +25,11 @@ var TAB = {
   HOLIDAYS: 'holidays',
   LEAVES: 'leave_requests',
   REPORTS: 'reports',
+  RAW_ATTENDANCE: 'Raw_Attendance',
 };
 
 var HEADERS = {
-  employees: ['id', 'name', 'phone', 'role', 'department', 'branch', 'designation', 'created_at'],
+  employees: ['id', 'name', 'phone', 'role', 'department', 'branch', 'designation', 'monthly_salary', 'prev_ot_hours', 'prev_ot_minutes', 'created_at'],
   attendance: ['id', 'emp_id', 'emp_name', 'punch_type', 'timestamp', 'lat', 'lng', 'status', 'distance_from_office'],
   settings: ['key', 'value'],
   branches: ['id', 'name', 'office_lat', 'office_lng', 'radius_meters', 'shift_start', 'shift_end',
@@ -39,6 +40,11 @@ var HEADERS = {
   holidays: ['id', 'name', 'month', 'date', 'scope', 'emp_ids', 'created_at', 'created_by'],
   leave_requests: ['id', 'emp_id', 'emp_name', 'branch', 'leave_type', 'dates', 'reason', 'status', 'created_at'],
   reports: ['id', 'name', 'type', 'month', 'branch', 'department', 'generated_at', 'file_path'],
+  Raw_Attendance: [
+    'Record_ID', 'Device_SN', 'Employee_ID', 'Employee_Name',
+    'Punch_Timestamp', 'Punch_Date', 'Punch_Time',
+    'Verify_Mode', 'InOut', 'Event', 'Synced_At'
+  ],
 };
 
 /** FastAPI action → Apps Script handler. See MAPPING.md for full route table. */
@@ -94,6 +100,8 @@ var ACTIONS = {
   'reports.get_by_id': reportsGetById,
   'reports.create': reportsCreate,
   'reports.delete': reportsDelete,
+
+  'aiface.ingest': aifaceIngestRaw,
 };
 
 function doGet(e) {
@@ -134,6 +142,12 @@ function doPost(e) {
     if (!verifySecret_(body.secret)) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401);
     }
+
+    // AiFace connector format: { secret, records: [...] }
+    if (Array.isArray(body.records)) {
+      return jsonResponse(aifaceIngestRaw({ records: body.records }));
+    }
+
     var action = body.action;
     var args = body.args || {};
     if (!action || !ACTIONS[action]) {

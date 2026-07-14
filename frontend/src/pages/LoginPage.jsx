@@ -90,10 +90,6 @@ export default function LoginPage() {
           ) : 'Sign In'}
         </button>
       </div>
-
-      <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 'auto', paddingTop: 40, textAlign: 'center' }}>
-        Admin: 9000000000 · Back Office: 9111111111 · Salon: 9222222222
-      </p>
     </div>
   )
 }
