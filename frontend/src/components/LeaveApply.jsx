@@ -71,7 +71,7 @@ export default function LeaveApply() {
     setSubmitting(true)
     try {
       await api.applyLeave({ leave_type: leaveType, dates, reason: reason.trim() })
-      toast('Leave request submitted', 'success')
+      toast('Leave request submitted — admins notified on WhatsApp', 'success')
       setSingleDate('')
       setMultiDates([emptyDateRow(), emptyDateRow()])
       setReason('')
@@ -98,7 +98,7 @@ export default function LeaveApply() {
         <div className="leave-apply-header-text">
           <p className="leave-apply-title">Apply for Leave</p>
           <p className="leave-apply-subtitle">
-            Single day or multiple dates · sent to HR for approval
+            Admins are notified on WhatsApp when you submit
           </p>
         </div>
         <button

@@ -1,25 +1,28 @@
 """
-ZKTeco ADMS / eSSL AiFace push protocol receiver.
+ZKTeco ADMS / eSSL AiFace push protocol receiver (VPS-only).
 
-Configure on device: COMM → Cloud Server Setting
+No salon PC or always-on bridge. Configure on device:
+  COMM → Cloud Server Setting
   Server: 103.204.169.245
   Port: 8002
   HTTPS: OFF
-  Path: /iclock/cdata  (device default)
 
-Flow: face scan → internet → VPS → Raw_Attendance → monthly attendance_YYYY-MM
+Flow: face scan → device pushes to VPS over internet → Raw_Attendance → attendance_YYYY-MM
 """
 
 import json
+import logging
 import traceback
 from datetime import datetime, timezone, timedelta
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
 
 from models.sheets import SettingsSheet
 from utils.scanner_auto_map import auto_map_users
 from utils.scanner_parse import parse_attlog_body, parse_user_body, parse_user_line
 from utils.scanner_user_cache import merge_scanner_user_cache
+from utils.adms_command_queue import compose_getrequest_response
 from utils.raw_attendance_sheet import append_scanner_rows
 from utils.map_raw_attendance import map_pending_raw_to_attendance
 
@@ -27,6 +30,11 @@ router = APIRouter()
 
 DEVICE_SN = "AYTD26044332"
 IST = timezone(timedelta(hours=5, minutes=30))
+logger = logging.getLogger("uvicorn.error")
+
+
+def _cloudtime() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _push_options(sn: str) -> str:
@@ -61,17 +69,23 @@ def _log_device_event(kind: str, detail: str, extra: dict | None = None) -> None
         pass
 
 
-def _ingest_attlog(rows: list[dict], source: str) -> None:
+def _ingest_attlog(
+    rows: list[dict],
+    source: str,
+    device_sn: str = DEVICE_SN,
+    map_after: bool = True,
+) -> dict:
     """Write punches to Raw_Attendance, then map into monthly attendance tabs."""
     if not rows:
-        return
+        return {"ok": True, "raw": {"inserted": 0, "duplicates": 0}, "mapped": {"written": 0}}
     try:
-        result = append_scanner_rows(rows, device_sn=DEVICE_SN)
+        result = append_scanner_rows(rows, device_sn=device_sn)
         mapped = {"written": 0}
-        try:
-            mapped = map_pending_raw_to_attendance(limit=300)
-        except Exception as map_exc:
-            _log_device_event("map_error", str(map_exc))
+        if map_after:
+            try:
+                mapped = map_pending_raw_to_attendance(limit=300, fresh_raw=True)
+            except Exception as map_exc:
+                _log_device_event("map_error", str(map_exc))
         _log_device_event(
             "attlog",
             f"raw +{result.get('inserted', 0)} mapped +{mapped.get('written', 0)}",
@@ -83,13 +97,207 @@ def _ingest_attlog(rows: list[dict], source: str) -> None:
             },
         )
         SettingsSheet.set("last_scanner_sync", datetime.now(IST).isoformat())
+        return {"ok": True, "raw": result, "mapped": mapped}
     except Exception as exc:
         _log_device_event("error", str(exc))
+        logger.exception(
+            "scanner attendance ingest failed source=%s sn=%s",
+            source,
+            device_sn,
+        )
         try:
             SettingsSheet.set(
                 "last_scanner_error",
                 json.dumps({"error": str(exc), "trace": traceback.format_exc()[-400:]}),
             )
+        except Exception:
+            pass
+        return {"ok": False, "error": str(exc)}
+
+
+def _sa_a120_rows(payload: dict) -> list[dict]:
+    records = payload.get("record")
+    if not isinstance(records, list):
+        raise ValueError("sendlog.record must be an array")
+
+    rows = []
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            raise ValueError(f"sendlog.record[{index}] must be an object")
+        pin = record.get("enrollid")
+        timestamp = record.get("time")
+        if pin is None or not str(pin).strip():
+            raise ValueError(f"sendlog.record[{index}].enrollid is required")
+        if not timestamp or not str(timestamp).strip():
+            raise ValueError(f"sendlog.record[{index}].time is required")
+        rows.append(
+            {
+                "scanner_user_id": str(pin),
+                "name": str(record.get("name") or ""),
+                "timestamp": str(timestamp),
+                "punch_type": "out" if str(record.get("inout")) == "1" else "in",
+                "verify_mode": (
+                    "" if record.get("mode") is None else str(record.get("mode"))
+                ),
+                "event": (
+                    "" if record.get("event") is None else str(record.get("event"))
+                ),
+            }
+        )
+    return rows
+
+
+async def _handle_sa_a120_socket(websocket: WebSocket) -> None:
+    await websocket.accept()
+    client = websocket.client.host if websocket.client else "unknown"
+    registered_sn: str | None = None
+    logger.info("SA-A120 websocket connected client=%s path=%s", client, websocket.url.path)
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.warning("SA-A120 invalid JSON client=%s bytes=%d", client, len(raw))
+                await websocket.send_json(
+                    {"ret": "error", "result": False, "reason": "invalid json"}
+                )
+                continue
+
+            if not isinstance(payload, dict):
+                await websocket.send_json(
+                    {"ret": "error", "result": False, "reason": "JSON object required"}
+                )
+                continue
+
+            cmd = str(payload.get("cmd") or "").strip().lower()
+            sn = str(payload.get("sn") or registered_sn or "").strip()
+            logger.info(
+                "SA-A120 message client=%s cmd=%s sn=%s bytes=%d keys=%s",
+                client,
+                cmd or "-",
+                sn or "-",
+                len(raw),
+                sorted(payload.keys()),
+            )
+
+            if cmd == "reg":
+                if sn != DEVICE_SN:
+                    logger.warning("SA-A120 registration rejected client=%s sn=%s", client, sn)
+                    await websocket.send_json(
+                        {
+                            "ret": "reg",
+                            "result": False,
+                            "reason": "unknown serial number",
+                        }
+                    )
+                    await websocket.close(code=1008)
+                    return
+
+                registered_sn = sn
+                devinfo = payload.get("devinfo")
+                logger.info(
+                    "SA-A120 registered client=%s sn=%s devinfo=%s",
+                    client,
+                    sn,
+                    devinfo if isinstance(devinfo, dict) else {},
+                )
+                await websocket.send_json(
+                    {
+                        "ret": "reg",
+                        "result": True,
+                        "cloudtime": _cloudtime(),
+                        "nosenduser": True,
+                    }
+                )
+                continue
+
+            if cmd == "sendlog":
+                if registered_sn != DEVICE_SN:
+                    await websocket.send_json(
+                        {
+                            "ret": "sendlog",
+                            "result": False,
+                            "reason": "device not registered",
+                        }
+                    )
+                    continue
+
+                try:
+                    rows = _sa_a120_rows(payload)
+                except ValueError as exc:
+                    logger.warning(
+                        "SA-A120 invalid sendlog client=%s sn=%s error=%s",
+                        client,
+                        registered_sn,
+                        exc,
+                    )
+                    await websocket.send_json(
+                        {"ret": "sendlog", "result": False, "reason": str(exc)}
+                    )
+                    continue
+
+                result = await run_in_threadpool(
+                    _ingest_attlog,
+                    rows,
+                    "sa-a120-websocket",
+                    registered_sn,
+                    False,
+                )
+                if not result.get("ok"):
+                    await websocket.send_json(
+                        {
+                            "ret": "sendlog",
+                            "result": False,
+                            "reason": "attendance ingest failed",
+                        }
+                    )
+                    continue
+
+                logger.info(
+                    "SA-A120 sendlog accepted client=%s sn=%s count=%d inserted=%s duplicates=%s",
+                    client,
+                    registered_sn,
+                    len(rows),
+                    result.get("raw", {}).get("inserted", 0),
+                    result.get("raw", {}).get("duplicates", 0),
+                )
+                await websocket.send_json(
+                    {
+                        "ret": "sendlog",
+                        "result": True,
+                        "count": len(rows),
+                        "logindex": payload.get("logindex", 0),
+                        "cloudtime": _cloudtime(),
+                        "access": 1,
+                    }
+                )
+                continue
+
+            logger.warning(
+                "SA-A120 unsupported command client=%s sn=%s cmd=%s",
+                client,
+                registered_sn or sn or "-",
+                cmd or "-",
+            )
+            await websocket.send_json(
+                {
+                    "ret": cmd or "error",
+                    "result": False,
+                    "reason": "unsupported command",
+                }
+            )
+    except WebSocketDisconnect:
+        logger.info("SA-A120 websocket disconnected client=%s sn=%s", client, registered_sn or "-")
+    except Exception:
+        logger.exception(
+            "SA-A120 websocket failure client=%s sn=%s",
+            client,
+            registered_sn or "-",
+        )
+        try:
+            await websocket.close(code=1011)
         except Exception:
             pass
 
@@ -116,6 +324,18 @@ def _sync_users(body: str, source: str) -> None:
 def _plain_ok() -> Response:
     # ZKTeco ADMS expects plain text "OK" (CRLF), never JSON.
     return Response(content="OK\r\n", media_type="text/plain")
+
+
+@router.websocket("/")
+@router.websocket("/ws")
+async def sa_a120_websocket(websocket: WebSocket):
+    """
+    SA-A120 WebSocket+JSON receiver.
+
+    The root route supports scanners configured with only an IP and port;
+    /ws is also available for explicit WebSocket clients and diagnostics.
+    """
+    await _handle_sa_a120_socket(websocket)
 
 
 @router.api_route("/iclock/cdata", methods=["GET", "POST"])
@@ -155,11 +375,11 @@ async def iclock_cdata(request: Request):
 @router.api_route("/iclock/getrequest", methods=["GET", "POST"])
 async def iclock_getrequest(request: Request):
     """
-    Device heartbeat poll. Idle response must be plain OK.
-    Do NOT spam DATA QUERY every poll — some firmwares then stop ATTLOG push.
+    Device heartbeat poll.
+    Yunatt / AiFace firmware expects GET OPTION FROM here to begin ATTLOG upload.
     """
     sn = request.query_params.get("SN", DEVICE_SN)
-    # Avoid Sheets writes on every heartbeat (quota killer). Log at most every ~5 minutes.
+    # Log at most every ~5 minutes (avoid Sheets quota from Settings writes).
     try:
         raw = SettingsSheet.get("last_scanner_device_event", "")
         should_log = True
@@ -177,11 +397,31 @@ async def iclock_getrequest(request: Request):
             _log_device_event("poll", f"getrequest from {sn}")
     except Exception:
         pass
+    # Options + VPS pull commands (QUERY ATTLOG / CHECK) on each heartbeat.
+    body = compose_getrequest_response(sn, _push_options(sn))
+    return Response(content=body, media_type="text/plain")
+
+
+@router.api_route("/iclock/registry", methods=["GET", "POST"])
+async def iclock_registry(request: Request):
+    """Device registration handshake (some firmware requires this before ATTLOG)."""
+    sn = request.query_params.get("SN", DEVICE_SN)
+    _log_device_event("registry", f"register from {sn}")
     return _plain_ok()
 
 
 @router.api_route("/iclock/devicecmd", methods=["POST"])
 async def iclock_devicecmd(request: Request):
+    sn = request.query_params.get("SN", DEVICE_SN)
+    try:
+        raw = (await request.body()).decode("utf-8", errors="replace")
+        _log_device_event(
+            "devicecmd",
+            raw[:400] or "empty",
+            {"sn": sn},
+        )
+    except Exception:
+        pass
     return _plain_ok()
 
 

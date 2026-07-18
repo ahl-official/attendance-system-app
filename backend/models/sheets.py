@@ -54,7 +54,11 @@ SCOPES = [
 ]
 
 SHEET_HEADERS = {
-    "employees":   ["id", "name", "phone", "role", "department", "branch", "designation", "monthly_salary", "prev_ot_hours", "prev_ot_minutes", "created_at"],
+    "employees":   [
+        "id", "name", "phone", "role", "department", "branch", "designation",
+        "monthly_salary", "prev_ot_hours", "prev_ot_minutes", "created_at",
+        "joining_date", "late_monthly_allowance",
+    ],
     "attendance":  ["id", "emp_id", "emp_name", "punch_type", "timestamp", "lat", "lng", "status", "distance_from_office"],
     "settings":    ["key", "value"],
     "branches":    ["id", "name", "office_lat", "office_lng", "radius_meters",
@@ -65,7 +69,19 @@ SHEET_HEADERS = {
     "notes":       ["id", "content", "posted_by", "date", "created_at"],
     "holidays":    ["id", "name", "month", "date", "scope", "emp_ids", "created_at", "created_by"],
     "leave_requests": ["id", "emp_id", "emp_name", "branch", "leave_type", "dates", "reason", "status", "created_at"],
+    "deductions":  ["id", "emp_id", "emp_name", "amount", "reason", "date", "created_by", "created_at", "month"],
+    "notifications": ["id", "emp_id", "emp_name", "kind", "title", "body", "due_date", "read", "created_at"],
+    "wa_approvals": [
+        "id", "emp_id", "emp_name", "date", "type", "type_raw", "department",
+        "reason", "approved_by", "handover", "message_id", "chat_id", "raw_body",
+        "match_status", "mode", "created_at", "month",
+    ],
     "reports":     ["id", "name", "type", "month", "branch", "department", "generated_at", "file_path"],
+    "Raw_Attendance": [
+        "Record_ID", "Device_SN", "Employee_ID", "Employee_Name",
+        "Punch_Timestamp", "Punch_Date", "Punch_Time", "Verify_Mode",
+        "InOut", "Event", "Synced_At",
+    ],
 }
 
 DEFAULT_SETTINGS = {
@@ -644,6 +660,7 @@ def init_sheets():
     _migrate_branch_late_policies()
     _migrate_head_office_employees()
     _migrate_employee_salary_column()
+    _migrate_employee_lifecycle_columns()
 
     # Seed default department
     if not get_sheet("departments").get_all_records():
@@ -976,11 +993,103 @@ class AttendanceSheet:
 
     @staticmethod
     def day_first_in_last_out(punches: List[dict]) -> tuple[Optional[dict], Optional[dict]]:
-        """Collapse multi-scan days to first punch-in and last punch-out."""
+        """App display/payroll day view: first punch-in + last punch-out only.
+
+        Intermediate scanner punches are kept in storage but must not replace
+        the day's shown in/out times.
+        """
         ordered = sorted(punches, key=lambda p: str(p.get("timestamp") or ""))
         ins = [p for p in ordered if str(p.get("punch_type") or "").lower() == "in"]
         outs = [p for p in ordered if str(p.get("punch_type") or "").lower() == "out"]
         return (ins[0] if ins else None, outs[-1] if outs else None)
+
+    @staticmethod
+    def get_by_id(punch_id: int, year: int, month: int) -> Optional[dict]:
+        for r in AttendanceSheet._records_for_month(year, month):
+            if str(r.get("id")) == str(punch_id):
+                return dict(r)
+        return None
+
+    @staticmethod
+    def update(punch_id: int, year: int, month: int, fields: dict) -> Optional[dict]:
+        """Update a punch row in attendance_YYYY-MM."""
+        if _using_apps_script():
+            row = _as("attendance.update", {
+                "punch_id": punch_id,
+                "year": year,
+                "month": month,
+                "fields": fields,
+            })
+            return dict(row) if row else None
+        tab = attendance_month_tab(year, month)
+        ws = get_sheet(tab)
+        headers = ws.row_values(1)
+        row_idx = _find_row_index(ws, "id", punch_id)
+        if not row_idx:
+            return None
+        row = ws.row_values(row_idx)
+        rec = _row_to_dict(headers, row)
+        allowed = {"punch_type", "timestamp", "status", "lat", "lng", "distance_from_office", "emp_name"}
+        for k, v in fields.items():
+            if k in allowed and k in headers:
+                rec[k] = v
+        ws.update(f"A{row_idx}", [[rec.get(h, "") for h in headers]])
+        _invalidate_sheet_cache(tab)
+        return rec
+
+    @staticmethod
+    def delete(punch_id: int, year: int, month: int) -> bool:
+        if _using_apps_script():
+            return bool(_as("attendance.delete", {
+                "punch_id": punch_id, "year": year, "month": month,
+            }))
+        tab = attendance_month_tab(year, month)
+        ws = get_sheet(tab)
+        row_idx = _find_row_index(ws, "id", punch_id)
+        if not row_idx:
+            return False
+        ws.delete_rows(row_idx)
+        _invalidate_sheet_cache(tab)
+        return True
+
+    @staticmethod
+    def delete_employee_day_punches(emp_id: int, date_str: str, punch_types: Optional[List[str]] = None) -> int:
+        """Delete punches for emp on date. Optionally filter by punch_type list."""
+        try:
+            y, m = int(date_str[:4]), int(date_str[5:7])
+        except Exception:
+            return 0
+        day_rows = [
+            r for r in AttendanceSheet.for_employee_date(emp_id, date_str)
+            if not punch_types or str(r.get("punch_type") or "").lower() in punch_types
+        ]
+        if not day_rows:
+            return 0
+        if _using_apps_script():
+            deleted = 0
+            for r in day_rows:
+                try:
+                    pid = int(r["id"])
+                except (TypeError, ValueError):
+                    continue
+                if AttendanceSheet.delete(pid, y, m):
+                    deleted += 1
+            return deleted
+        tab = attendance_month_tab(y, m)
+        ws = get_sheet(tab)
+        row_indices = []
+        for r in day_rows:
+            idx = _find_row_index(ws, "id", r.get("id"))
+            if idx:
+                row_indices.append(idx)
+        deleted = 0
+        for idx in sorted(set(row_indices), reverse=True):
+            ws.delete_rows(idx)
+            deleted += 1
+        if deleted:
+            _invalidate_sheet_cache(tab)
+        return deleted
+
 
 # ---------------------------------------------------------------------------
 # Settings
@@ -1121,6 +1230,18 @@ def _migrate_employee_salary_column():
     headers = list(ws.row_values(1))
     needed = ["monthly_salary", "prev_ot_hours", "prev_ot_minutes"]
     for col_name in needed:
+        if col_name in headers:
+            continue
+        col = len(headers) + 1
+        ws.update_cell(1, col, col_name)
+        headers.append(col_name)
+
+
+def _migrate_employee_lifecycle_columns():
+    """Add joining_date + late_monthly_allowance columns if missing."""
+    ws = get_sheet("employees")
+    headers = list(ws.row_values(1))
+    for col_name in ("joining_date", "late_monthly_allowance"):
         if col_name in headers:
             continue
         col = len(headers) + 1
@@ -1293,6 +1414,220 @@ class NoteSheet:
 
 
 # ---------------------------------------------------------------------------
+# Manual salary deductions
+# ---------------------------------------------------------------------------
+
+class DeductionSheet:
+    @staticmethod
+    def all(month: str = "", emp_id: Optional[int] = None) -> List[dict]:
+        records = [dict(r) for r in _get_cached_records("deductions")]
+        if month:
+            records = [r for r in records if str(r.get("month", "")) == month or str(r.get("date", "")).startswith(month)]
+        if emp_id is not None:
+            records = [r for r in records if str(r.get("emp_id")) == str(emp_id)]
+        return sorted(records, key=lambda r: str(r.get("date", "")), reverse=True)
+
+    @staticmethod
+    def create(
+        emp_id: int,
+        emp_name: str,
+        amount: float,
+        reason: str,
+        deduction_date: str,
+        created_by: str,
+    ) -> dict:
+        ws = get_sheet("deductions")
+        new_id = _next_id(ws)
+        month = deduction_date[:7] if len(deduction_date) >= 7 else ""
+        now = now_iso()
+        amount = round(float(amount), 2)
+        ws.append_row([
+            new_id, emp_id, emp_name, amount, reason, deduction_date, created_by, now, month,
+        ])
+        _invalidate_sheet_cache("deductions")
+        return {
+            "id": new_id,
+            "emp_id": emp_id,
+            "emp_name": emp_name,
+            "amount": amount,
+            "reason": reason,
+            "date": deduction_date,
+            "created_by": created_by,
+            "created_at": now,
+            "month": month,
+        }
+
+    @staticmethod
+    def delete(deduction_id: int) -> bool:
+        ws = get_sheet("deductions")
+        row_idx = _find_row_index(ws, "id", deduction_id)
+        if not row_idx:
+            return False
+        ws.delete_rows(row_idx)
+        _invalidate_sheet_cache("deductions")
+        return True
+
+    @staticmethod
+    def month_total(emp_id: int, year: int, month: int) -> float:
+        key = f"{year}-{month:02d}"
+        total = 0.0
+        for r in DeductionSheet.all(month=key, emp_id=emp_id):
+            try:
+                total += float(r.get("amount") or 0)
+            except (TypeError, ValueError):
+                continue
+        return round(total, 2)
+
+
+# ---------------------------------------------------------------------------
+# In-app notifications (lifecycle milestones, etc.)
+# ---------------------------------------------------------------------------
+
+class NotificationSheet:
+    @staticmethod
+    def all(emp_id: Optional[int] = None, unread_only: bool = False, limit: int = 100) -> List[dict]:
+        records = [dict(r) for r in _get_cached_records("notifications")]
+        if emp_id is not None:
+            records = [r for r in records if str(r.get("emp_id")) == str(emp_id)]
+        if unread_only:
+            records = [r for r in records if str(r.get("read", "")).lower() not in ("1", "true", "yes")]
+        records = sorted(records, key=lambda r: str(r.get("created_at", "")), reverse=True)
+        return records[:limit]
+
+    @staticmethod
+    def create(
+        emp_id: int,
+        emp_name: str,
+        kind: str,
+        title: str,
+        body: str,
+        due_date: str = "",
+    ) -> dict:
+        ws = get_sheet("notifications")
+        # Dedupe same milestone notification for same due date
+        for r in ws.get_all_records():
+            if (
+                str(r.get("emp_id")) == str(emp_id)
+                and str(r.get("kind")) == kind
+                and str(r.get("due_date", "")) == due_date
+            ):
+                existing = dict(r)
+                existing["_was_created"] = False
+                return existing
+        new_id = _next_id(ws)
+        now = now_iso()
+        ws.append_row([new_id, emp_id, emp_name, kind, title, body, due_date, "0", now])
+        _invalidate_sheet_cache("notifications")
+        return {
+            "id": new_id,
+            "emp_id": emp_id,
+            "emp_name": emp_name,
+            "kind": kind,
+            "title": title,
+            "body": body,
+            "due_date": due_date,
+            "read": "0",
+            "created_at": now,
+            "_was_created": True,
+        }
+
+    @staticmethod
+    def mark_read(notification_id: int) -> bool:
+        ws = get_sheet("notifications")
+        headers = ws.row_values(1)
+        if "read" not in headers:
+            return False
+        row_idx = _find_row_index(ws, "id", notification_id)
+        if not row_idx:
+            return False
+        col = headers.index("read") + 1
+        ws.update_cell(row_idx, col, "1")
+        _invalidate_sheet_cache("notifications")
+        return True
+
+
+# ---------------------------------------------------------------------------
+# WhatsApp group absence approvals
+# ---------------------------------------------------------------------------
+
+class WaApprovalSheet:
+    @staticmethod
+    def all(month: str = "", emp_id: Optional[int] = None, limit: int = 200) -> List[dict]:
+        try:
+            records = [dict(r) for r in _get_cached_records("wa_approvals")]
+        except Exception:
+            return []
+        if month:
+            records = [
+                r for r in records
+                if str(r.get("month", "")) == month or str(r.get("date", "")).startswith(month)
+            ]
+        if emp_id is not None:
+            records = [r for r in records if str(r.get("emp_id")) == str(emp_id)]
+        records = sorted(records, key=lambda r: str(r.get("created_at", "")), reverse=True)
+        return records[:limit]
+
+    @staticmethod
+    def for_employee_month(emp_id: int, year: int, month: int) -> Dict[str, dict]:
+        """Map date ISO → approval row (matched only)."""
+        key = f"{year}-{month:02d}"
+        out: Dict[str, dict] = {}
+        for r in WaApprovalSheet.all(month=key, emp_id=emp_id, limit=500):
+            if str(r.get("match_status") or "") != "matched":
+                continue
+            d = str(r.get("date") or "")
+            if d:
+                out[d] = r
+        return out
+
+    @staticmethod
+    def find_by_message_id(message_id: str) -> Optional[dict]:
+        if not message_id:
+            return None
+        for r in WaApprovalSheet.all(limit=500):
+            if str(r.get("message_id") or "") == message_id:
+                return r
+        return None
+
+    @staticmethod
+    def create(row: dict) -> dict:
+        ws = get_sheet("wa_approvals")
+        # Dedupe by message_id
+        msg_id = str(row.get("message_id") or "")
+        if msg_id:
+            for r in ws.get_all_records():
+                if str(r.get("message_id") or "") == msg_id:
+                    return dict(r)
+        new_id = _next_id(ws)
+        date_s = str(row.get("date") or "")
+        month = date_s[:7] if len(date_s) >= 7 else ""
+        now = now_iso()
+        rec = {
+            "id": new_id,
+            "emp_id": row.get("emp_id") or "",
+            "emp_name": row.get("emp_name") or "",
+            "date": date_s,
+            "type": row.get("type") or "full_day",
+            "type_raw": row.get("type_raw") or "",
+            "department": row.get("department") or "",
+            "reason": row.get("reason") or "",
+            "approved_by": row.get("approved_by") or "",
+            "handover": row.get("handover") or "",
+            "message_id": msg_id,
+            "chat_id": row.get("chat_id") or "",
+            "raw_body": (row.get("raw_body") or "")[:1500],
+            "match_status": row.get("match_status") or "unmatched",
+            "mode": row.get("mode") or "TEST",
+            "created_at": now,
+            "month": month,
+        }
+        headers = ws.row_values(1) or SHEET_HEADERS["wa_approvals"]
+        ws.append_row([rec.get(h, "") for h in headers])
+        _invalidate_sheet_cache("wa_approvals")
+        return rec
+
+
+# ---------------------------------------------------------------------------
 # Holidays (HR assigns all staff or selected individuals — no tags)
 # ---------------------------------------------------------------------------
 
@@ -1438,11 +1773,16 @@ class LeaveSheet:
         leave_type: str,
         dates: List[str],
         reason: str,
+        status: str = "pending",
     ) -> dict:
+        status = (status or "pending").strip().lower()
+        if status not in ("pending", "approved", "rejected"):
+            status = "pending"
         if _using_apps_script():
             return LeaveSheet._serialize(_as("leaves.create", {
                 "emp_id": emp_id, "emp_name": emp_name, "branch": branch,
                 "leave_type": leave_type, "dates": dates, "reason": reason,
+                "status": status,
             }))
         ws = get_sheet("leave_requests")
         new_id = _next_id(ws)
@@ -1450,13 +1790,89 @@ class LeaveSheet:
         dates_json = json.dumps(dates)
         ws.append_row([
             new_id, emp_id, emp_name, branch, leave_type,
-            dates_json, reason, "pending", now,
+            dates_json, reason, status, now,
         ])
+        _invalidate_sheet_cache("leave_requests")
         return LeaveSheet._serialize({
             "id": new_id, "emp_id": emp_id, "emp_name": emp_name, "branch": branch,
             "leave_type": leave_type, "dates": dates_json, "reason": reason,
-            "status": "pending", "created_at": now,
+            "status": status, "created_at": now,
         })
+
+    @staticmethod
+    def set_status(leave_id: int, status: str) -> Optional[dict]:
+        status = (status or "").strip().lower()
+        if status not in ("pending", "approved", "rejected"):
+            return None
+        ws = get_sheet("leave_requests")
+        headers = ws.row_values(1)
+        if "status" not in headers:
+            return None
+        row_idx = _find_row_index(ws, "id", leave_id)
+        if not row_idx:
+            return None
+        col = headers.index("status") + 1
+        ws.update_cell(row_idx, col, status)
+        _invalidate_sheet_cache("leave_requests")
+        row = ws.row_values(row_idx)
+        return LeaveSheet._serialize(_row_to_dict(headers, row))
+
+    @staticmethod
+    def upsert_whatsapp_approval(
+        emp_id: int,
+        emp_name: str,
+        branch: str,
+        date_iso: str,
+        wa_type: str,
+        reason: str,
+        approved_by: str = "",
+    ) -> dict:
+        """Map a WhatsApp group approval into leave_requests (approved).
+
+        - Approves any overlapping pending leave for that date
+        - Creates an approved leave row if none exists yet
+        """
+        dates = [date_iso]
+        tag = "half-day" if wa_type == "half_day" else "full-day"
+        reason_bits = [f"[WhatsApp {tag}]"]
+        if reason:
+            reason_bits.append(reason)
+        if approved_by:
+            reason_bits.append(f"Approved by: {approved_by}")
+        full_reason = " | ".join(reason_bits)
+
+        approved_existing = []
+        for leave in LeaveSheet.for_employee(emp_id):
+            leave_dates = set(leave.get("dates") or [])
+            if date_iso not in leave_dates:
+                continue
+            st = str(leave.get("status") or "").lower()
+            if st == "rejected":
+                continue
+            if st == "pending":
+                updated = LeaveSheet.set_status(int(leave["id"]), "approved")
+                if updated:
+                    approved_existing.append(updated)
+            else:
+                approved_existing.append(leave)
+
+        if approved_existing:
+            return {
+                "action": "approved_existing",
+                "leave": approved_existing[0],
+                "count": len(approved_existing),
+            }
+
+        created = LeaveSheet.create(
+            emp_id=emp_id,
+            emp_name=emp_name,
+            branch=branch or "",
+            leave_type="single",
+            dates=dates,
+            reason=full_reason,
+            status="approved",
+        )
+        return {"action": "created", "leave": created, "count": 1}
 
 
 # ---------------------------------------------------------------------------

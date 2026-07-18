@@ -51,6 +51,7 @@ export const api = {
   updateEmployee: (id, data) => request('PUT', `/employees/${id}`, data),
   deleteEmployee: (id) => request('DELETE', `/employees/${id}`),
   bulkImportEmployees: (data) => request('POST', '/employees/bulk', data),
+  syncEmployeesFromScanner: () => request('POST', '/employees/sync-from-scanner'),
   getBranches: () => request('GET', '/employees/branches/all'),
   getDepartments: () => request('GET', '/employees/departments/all'),
 
@@ -77,6 +78,7 @@ export const api = {
   getScannerStatus: () => request('GET', '/settings/scanner-status'),
   updateScannerIdMap: (mapping) => request('PUT', '/settings/scanner-map', { mapping }),
   importScannerCsvAdmin: (csv_text) => request('POST', '/attendance/scanner/csv/admin', { branch: 'Salon', csv_text }),
+  adminSetDayAttendance: (data) => request('POST', '/attendance/admin/set-day', data),
   getMyBranchSettings: () => request('GET', '/settings/branch/me'),
   getBranchSettings: (name) => request('GET', `/settings/branch/${encodeURIComponent(name)}`),
   getSettingsBranches: () => request('GET', '/settings/branches'),
@@ -126,4 +128,29 @@ export const api = {
   },
   applyBalanceOt: (empId, year, month) =>
     request('POST', `/payroll/employee/${empId}/apply-balance-ot`, { year, month }),
+
+  // Deductions
+  listDeductions: (params = {}) => {
+    const q = new URLSearchParams(params).toString()
+    return request('GET', q ? `/deductions/?${q}` : '/deductions/')
+  },
+  createDeduction: (data) => request('POST', '/deductions/', data),
+  deleteDeduction: (id) => request('DELETE', `/deductions/${id}`),
+
+  // Lifecycle
+  getLifecycleMilestones: () => request('GET', '/lifecycle/milestones'),
+  notifyLifecycleDue: () => request('POST', '/lifecycle/milestones/notify-due'),
+  getLifecycleNotifications: (params = {}) => {
+    const q = new URLSearchParams(params).toString()
+    return request('GET', q ? `/lifecycle/notifications?${q}` : '/lifecycle/notifications')
+  },
+  getMyMilestones: () => request('GET', '/lifecycle/milestones/me'),
+
+  // WhatsApp
+  getWhatsAppStatus: () => request('GET', '/whatsapp/status'),
+  listWhatsAppApprovals: (params = {}) => {
+    const q = new URLSearchParams(params).toString()
+    return request('GET', q ? `/whatsapp/approvals?${q}` : '/whatsapp/approvals')
+  },
+  testWhatsAppParse: (text) => request('POST', '/whatsapp/test-parse', { text }),
 }

@@ -528,33 +528,13 @@ export default function MarkAttendance() {
             </h2>
             <p style={{ fontSize: 13, color: 'var(--text-secondary)', textAlign: 'center', lineHeight: 1.5, marginBottom: 20 }}>
               {locDenied
-                ? (window.isSecureContext
-                  ? 'Chrome blocked Location. Fix phone + site permission below — Site settings on the old http://…:8002 page will never work.'
-                  : 'Chrome locks Location on plain HTTP. Leave that Site settings page and open the HTTPS link.')
+                ? 'Chrome blocked Location. Turn on phone Location, allow Chrome → Location, then tap Try again.'
                 : 'We need your GPS location to confirm you are at the office before you can punch in or out.'}
             </p>
-            {!window.isSecureContext && (
-              <a
-                href="https://103.204.169.245.sslip.io"
-                style={{
-                  display: 'block',
-                  fontSize: 13,
-                  fontWeight: 700,
-                  color: 'var(--accent)',
-                  textAlign: 'center',
-                  marginBottom: 16,
-                  wordBreak: 'break-all',
-                  textDecoration: 'underline',
-                }}
-              >
-                Open https://103.204.169.245.sslip.io
-              </a>
-            )}
             <button
               className="btn btn-primary"
               onClick={startLocationWatch}
-              disabled={!window.isSecureContext}
-              style={{ width: '100%', height: 48, borderRadius: 12, fontSize: 15, fontWeight: 700, opacity: window.isSecureContext ? 1 : 0.5 }}
+              style={{ width: '100%', height: 48, borderRadius: 12, fontSize: 15, fontWeight: 700 }}
             >
               {locDenied ? 'Try again' : 'Allow location'}
             </button>

@@ -1,12 +1,15 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { api } from '../../utils/api'
 import { useToast } from '../../context/ToastContext'
-import { format, parseISO } from 'date-fns'
+import { format, parseISO, getDaysInMonth } from 'date-fns'
 import { monthIST } from '../../utils/datetime'
 
-function formatINR(n) {
+function formatINR(n, decimals = 0) {
   if (n == null || Number.isNaN(n)) return '—'
-  return `₹${Number(n).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`
+  return `₹${Number(n).toLocaleString('en-IN', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })}`
 }
 
 function formatOT(obj) {
@@ -20,6 +23,20 @@ function formatShortDate(dateStr) {
   } catch {
     return dateStr
   }
+}
+
+function daysInMonthFromParts(year, month) {
+  try {
+    return getDaysInMonth(new Date(year, month - 1, 1))
+  } catch {
+    return 30
+  }
+}
+
+function dailyFromMonthly(monthly, days) {
+  const m = parseFloat(monthly)
+  if (!days || Number.isNaN(m) || m <= 0) return null
+  return m / days
 }
 
 function StatBox({ label, value, color }) {
@@ -50,41 +67,121 @@ function HighlightChip({ color, children }) {
   )
 }
 
-function PayrollEmployeeCard({ row, year, month, onSaved }) {
+/** Quick salary setter — admin enters monthly; daily is calculated live. */
+function MonthlySalaryEditor({
+  empId,
+  empName,
+  initialMonthly = '',
+  initialOtH = '0',
+  initialOtM = '0',
+  daysInMonth,
+  onSaved,
+  compact = false,
+}) {
   const toast = useToast()
-  const [open, setOpen] = useState(false)
-  const [editing, setEditing] = useState(false)
-  const [salaryInput, setSalaryInput] = useState(String(row.monthly_salary || ''))
-  const [otH, setOtH] = useState(String(row.prev_ot_hours || 0))
-  const [otM, setOtM] = useState(String(row.prev_ot_minutes || 0))
+  const [monthly, setMonthly] = useState(String(initialMonthly || ''))
+  const [otH, setOtH] = useState(String(initialOtH || 0))
+  const [otM, setOtM] = useState(String(initialOtM || 0))
   const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    setMonthly(String(initialMonthly || ''))
+    setOtH(String(initialOtH || 0))
+    setOtM(String(initialOtM || 0))
+  }, [initialMonthly, initialOtH, initialOtM, empId])
+
+  const daily = dailyFromMonthly(monthly, daysInMonth)
+
+  const save = async () => {
+    const val = parseFloat(monthly)
+    if (Number.isNaN(val) || val < 0) {
+      toast('Enter a valid monthly salary', 'error')
+      return
+    }
+    setSaving(true)
+    try {
+      await api.setEmployeeSalary(empId, {
+        monthly_salary: val,
+        prev_ot_hours: parseInt(otH, 10) || 0,
+        prev_ot_minutes: parseInt(otM, 10) || 0,
+      })
+      toast(`${empName}: monthly salary saved`, 'success')
+      onSaved?.()
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+    setSaving(false)
+  }
+
+  return (
+    <div style={{
+      padding: compact ? 0 : 12,
+      borderRadius: compact ? 0 : 10,
+      background: compact ? 'transparent' : 'var(--card2)',
+      border: compact ? 'none' : '1px solid var(--border)',
+    }}>
+      {!compact && (
+        <p style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>{empName}</p>
+      )}
+      <label className="input-label">Monthly salary (₹)</label>
+      <input
+        className="input-field"
+        type="number"
+        min="0"
+        step="100"
+        value={monthly}
+        onChange={e => setMonthly(e.target.value)}
+        placeholder="e.g. 25000"
+      />
+      <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '8px 0 12px' }}>
+        {daily != null ? (
+          <>
+            Daily rate = {formatINR(parseFloat(monthly))} ÷ {daysInMonth} days ={' '}
+            <strong style={{ color: 'var(--accent)' }}>{formatINR(daily, 2)}/day</strong>
+            <br />
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Absents, late cuts & OT adjustments use this daily rate.
+            </span>
+          </>
+        ) : (
+          <span style={{ color: 'var(--text-muted)' }}>
+            Enter monthly salary — daily rate = monthly ÷ {daysInMonth} calendar days
+          </span>
+        )}
+      </p>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+        <div style={{ flex: 1 }}>
+          <label className="input-label">Prev OT hours</label>
+          <input className="input-field" type="number" min="0" value={otH} onChange={e => setOtH(e.target.value)} />
+        </div>
+        <div style={{ flex: 1 }}>
+          <label className="input-label">Prev OT mins</label>
+          <input className="input-field" type="number" min="0" max="59" value={otM} onChange={e => setOtM(e.target.value)} />
+        </div>
+      </div>
+      <button className="btn btn-primary" onClick={save} disabled={saving} style={{ width: '100%' }}>
+        {saving ? 'Saving…' : 'Save monthly salary'}
+      </button>
+    </div>
+  )
+}
+
+function PayrollEmployeeCard({ row, year, month, daysInMonth, onSaved }) {
+  const toast = useToast()
+  const [open, setOpen] = useState(!row.has_salary)
+  const [editingSalary, setEditingSalary] = useState(!row.has_salary)
   const [applying, setApplying] = useState(false)
 
   const att = row.attendance_summary || {}
   const ot = row.overtime_details || {}
   const h = row.highlights || {}
 
-  const saveSalary = async () => {
-    const val = parseFloat(salaryInput)
-    if (Number.isNaN(val) || val < 0) {
-      toast('Enter a valid salary amount', 'error')
-      return
+  useEffect(() => {
+    if (!row.has_salary) {
+      setOpen(true)
+      setEditingSalary(true)
     }
-    setSaving(true)
-    try {
-      await api.setEmployeeSalary(row.emp_id, {
-        monthly_salary: val,
-        prev_ot_hours: parseInt(otH, 10) || 0,
-        prev_ot_minutes: parseInt(otM, 10) || 0,
-      })
-      toast('Salary & previous OT updated', 'success')
-      setEditing(false)
-      onSaved()
-    } catch (e) {
-      toast(e.message, 'error')
-    }
-    setSaving(false)
-  }
+  }, [row.has_salary, row.emp_id])
 
   const applyBalance = async () => {
     setApplying(true)
@@ -106,6 +203,9 @@ function PayrollEmployeeCard({ row, year, month, onSaved }) {
             <p style={{ fontWeight: 600, fontSize: 15, marginBottom: 2 }}>{row.emp_name}</p>
             <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
               {row.designation || 'Employee'} · {row.branch}
+              {row.has_salary && (
+                <> · Monthly {formatINR(row.monthly_salary)} · Daily {formatINR(row.daily_salary, 2)}</>
+              )}
             </p>
             <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap' }}>
               {att.holiday_days > 0 && <HighlightChip color="#6FA8FF">{att.holiday_days} holiday</HighlightChip>}
@@ -126,10 +226,10 @@ function PayrollEmployeeCard({ row, year, month, onSaved }) {
                 <p style={{ fontSize: 18, fontWeight: 700, color: 'var(--accent)' }}>
                   {formatINR(row.final_salary ?? row.net_salary)}
                 </p>
-                <p style={{ fontSize: 11, color: 'var(--text-muted)' }}>final salary</p>
+                <p style={{ fontSize: 11, color: 'var(--text-muted)' }}>final pay</p>
               </>
             ) : (
-              <p style={{ fontSize: 12, color: 'var(--accent-red)' }}>No salary set</p>
+              <p style={{ fontSize: 12, color: 'var(--accent-red)', fontWeight: 600 }}>Set salary ↓</p>
             )}
           </div>
         </div>
@@ -137,179 +237,158 @@ function PayrollEmployeeCard({ row, year, month, onSaved }) {
 
       {open && (
         <div style={{ padding: '0 16px 16px', borderTop: '1px solid var(--border)' }}>
-          {/* Salary + previous OT edit */}
           <div style={{ paddingTop: 14, marginBottom: 14 }}>
-            <label className="input-label">Monthly salary & previous OT</label>
-            {editing ? (
-              <>
-                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-                  <input
-                    className="input-field"
-                    type="number"
-                    min="0"
-                    step="100"
-                    value={salaryInput}
-                    onChange={e => setSalaryInput(e.target.value)}
-                    placeholder="Monthly ₹"
-                    style={{ flex: 1 }}
-                  />
-                </div>
-                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-                  <input className="input-field" type="number" min="0" value={otH} onChange={e => setOtH(e.target.value)} placeholder="Prev OT hours" style={{ flex: 1 }} />
-                  <input className="input-field" type="number" min="0" max="59" value={otM} onChange={e => setOtM(e.target.value)} placeholder="Prev OT mins" style={{ flex: 1 }} />
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button className="btn btn-primary" onClick={saveSalary} disabled={saving}>{saving ? '…' : 'Save'}</button>
-                  <button className="btn btn-secondary" onClick={() => setEditing(false)}>Cancel</button>
-                </div>
-              </>
-            ) : (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div>
-                  <span style={{ fontSize: 16, fontWeight: 600 }}>{formatINR(row.monthly_salary)}</span>
-                  <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 8 }}>
-                    · Prev OT {row.prev_ot_hours || 0}h {row.prev_ot_minutes || 0}m
-                  </span>
-                </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <p style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', letterSpacing: 0.4 }}>
+                MONTHLY SALARY → DAILY RATE
+              </p>
+              {row.has_salary && !editingSalary && (
                 <button
+                  type="button"
                   className="btn btn-secondary"
-                  style={{ padding: '6px 12px', fontSize: 12 }}
-                  onClick={() => {
-                    setSalaryInput(String(row.monthly_salary || ''))
-                    setOtH(String(row.prev_ot_hours || 0))
-                    setOtM(String(row.prev_ot_minutes || 0))
-                    setEditing(true)
-                  }}
+                  style={{ padding: '4px 10px', fontSize: 12 }}
+                  onClick={() => setEditingSalary(true)}
                 >
-                  Edit
+                  Edit salary
                 </button>
+              )}
+            </div>
+
+            {editingSalary || !row.has_salary ? (
+              <MonthlySalaryEditor
+                empId={row.emp_id}
+                empName={row.emp_name}
+                initialMonthly={row.monthly_salary || ''}
+                initialOtH={row.prev_ot_hours || 0}
+                initialOtM={row.prev_ot_minutes || 0}
+                daysInMonth={daysInMonth}
+                compact
+                onSaved={() => {
+                  setEditingSalary(false)
+                  onSaved()
+                }}
+              />
+            ) : (
+              <div className="card" style={{ padding: 12, background: 'var(--card2)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
+                  <span>Monthly salary</span>
+                  <strong>{formatINR(row.monthly_salary)}</strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
+                  <span>Calendar days ({row.month_name})</span>
+                  <span>{daysInMonth}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, fontWeight: 600, color: 'var(--accent)' }}>
+                  <span>Daily rate</span>
+                  <span>{formatINR(row.daily_salary, 2)}</span>
+                </div>
+                <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 8 }}>
+                  Final pay = monthly − (daily × deduction days after OT adjust)
+                </p>
               </div>
             )}
           </div>
 
-          {/* 1. Attendance Summary */}
-          <p style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', marginBottom: 8, letterSpacing: 0.4 }}>ATTENDANCE SUMMARY</p>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, marginBottom: 14 }}>
-            <StatBox label="Present" value={att.present_days ?? 0} color="var(--accent)" />
-            <StatBox label="Absent" value={att.absent_days ?? 0} color="#FF4444" />
-            <StatBox label="Half Day" value={att.half_days ?? 0} color="#FFA500" />
-            <StatBox label="Late (>6m)" value={att.late_days ?? 0} color={att.late_days > 6 ? '#FF4444' : '#00C896'} />
-            <StatBox label="Holidays" value={att.holiday_days ?? 0} color="#6FA8FF" />
-            <StatBox label="Deduction days" value={att.deduction_days ?? 0} color={att.deduction_days > 0 ? '#FF4444' : '#00C896'} />
-          </div>
-
-          {/* 2. Overtime Details */}
-          <p style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', marginBottom: 8, letterSpacing: 0.4 }}>OVERTIME DETAILS</p>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 8, marginBottom: 14 }}>
-            <StatBox label="Previous OT" value={formatOT(ot.previous_month_ot)} />
-            <StatBox label="Current OT" value={formatOT(ot.current_month_ot)} color="#00C896" />
-            <StatBox label="Total OT" value={`${formatOT(ot.total_ot)} (${ot.total_ot?.days || 0}d)`} />
-            <StatBox label="Week-off OT" value={formatOT(ot.used_week_off_ot)} />
-            <StatBox label="Adjustment OT used" value={`${formatOT(ot.adjustment_ot)} (${ot.adjustment_ot?.days || 0}d)`} color="#FFA500" />
-            <StatBox label="Balance OT (carry)" value={formatOT(ot.balance_ot)} color="#6FA8FF" />
-          </div>
-
-          {/* Pay breakdown */}
           {row.has_salary && (
-            <div className="card" style={{ padding: 12, marginBottom: 14, background: 'var(--card2)' }}>
-              <p style={{ fontSize: 12, fontWeight: 600, marginBottom: 10, color: 'var(--text-secondary)' }}>PAY BREAKDOWN</p>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
-                <span>Base salary ({row.days_in_month} calendar days)</span>
-                <span>{formatINR(row.gross_salary)}</span>
+            <>
+              <p style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', marginBottom: 8, letterSpacing: 0.4 }}>ATTENDANCE SUMMARY</p>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, marginBottom: 14 }}>
+                <StatBox label="Present" value={att.present_days ?? 0} color="var(--accent)" />
+                <StatBox label="Absent" value={att.absent_days ?? 0} color="#FF4444" />
+                <StatBox label="Half Day" value={att.half_days ?? 0} color="#FFA500" />
+                <StatBox label="Late (>6m)" value={att.late_days ?? 0} color={att.late_days > 6 ? '#FF4444' : '#00C896'} />
+                <StatBox label="Holidays" value={att.holiday_days ?? 0} color="#6FA8FF" />
+                <StatBox label="Deduction days" value={att.deduction_days ?? 0} color={att.deduction_days > 0 ? '#FF4444' : '#00C896'} />
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
-                <span>Daily rate</span>
-                <span>{formatINR(row.daily_salary)}</span>
-              </div>
-              {att.deduction_days > 0 && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13, color: '#FF4444' }}>
-                  <span>Deduction ({att.deduction_days} days after OT adjust)</span>
-                  <span>− {formatINR(row.deduction_amount)}</span>
-                </div>
-              )}
-              {ot.adjustment_ot?.days > 0 && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13, color: '#00C896' }}>
-                  <span>OT covered</span>
-                  <span>{ot.adjustment_ot.days} day(s)</span>
-                </div>
-              )}
-              <div style={{ borderTop: '1px solid var(--border)', marginTop: 8, paddingTop: 8, display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: 15 }}>
-                <span>Final salary</span>
-                <span style={{ color: 'var(--accent)' }}>{formatINR(row.final_salary)}</span>
-              </div>
-            </div>
-          )}
 
-          {/* Transparency */}
-          {row.transparency_details && (
-            <div style={{ marginBottom: 14, padding: 12, borderRadius: 8, background: 'rgba(255, 193, 7, 0.08)', border: '1px solid rgba(255, 193, 7, 0.25)' }}>
-              <p style={{ fontSize: 12, fontWeight: 600, color: '#c9a227', marginBottom: 8 }}>Calculation transparency</p>
-              {Object.values(row.transparency_details).map((line, i) => (
-                <p key={i} style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 4, lineHeight: 1.4 }}>{line}</p>
-              ))}
-            </div>
-          )}
+              <p style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', marginBottom: 8, letterSpacing: 0.4 }}>OVERTIME DETAILS</p>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 8, marginBottom: 14 }}>
+                <StatBox label="Previous OT" value={formatOT(ot.previous_month_ot)} />
+                <StatBox label="Current OT" value={formatOT(ot.current_month_ot)} color="#00C896" />
+                <StatBox label="Total OT" value={`${formatOT(ot.total_ot)} (${ot.total_ot?.days || 0}d)`} />
+                <StatBox label="Week-off OT" value={formatOT(ot.used_week_off_ot)} />
+                <StatBox label="Adjustment OT used" value={`${formatOT(ot.adjustment_ot)} (${ot.adjustment_ot?.days || 0}d)`} color="#FFA500" />
+                <StatBox label="Balance OT (carry)" value={formatOT(ot.balance_ot)} color="#6FA8FF" />
+              </div>
 
-          {/* Highlights */}
-          {(h.holidays?.length > 0 || h.absent_dates?.length > 0 || h.late_events?.length > 0) && (
-            <div style={{ marginBottom: 12 }}>
-              <p style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', marginBottom: 8 }}>HIGHLIGHTS</p>
-              {h.holidays?.length > 0 && (
-                <div style={{ marginBottom: 8, padding: 10, borderRadius: 8, background: 'rgba(111,168,255,0.08)', border: '1px solid rgba(111,168,255,0.25)' }}>
-                  <p style={{ fontSize: 12, fontWeight: 600, color: '#6FA8FF', marginBottom: 4 }}>Paid holidays</p>
-                  {h.holidays.map((hol, i) => (
-                    <p key={i} style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{formatShortDate(hol.date)} — {hol.name}</p>
+              <div className="card" style={{ padding: 12, marginBottom: 14, background: 'var(--card2)' }}>
+                <p style={{ fontSize: 12, fontWeight: 600, marginBottom: 10, color: 'var(--text-secondary)' }}>PAY BREAKDOWN</p>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
+                  <span>Monthly salary</span>
+                  <span>{formatINR(row.gross_salary)}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
+                  <span>Daily rate ({daysInMonth} days)</span>
+                  <span>{formatINR(row.daily_salary, 2)}</span>
+                </div>
+                {att.deduction_days > 0 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13, color: '#FF4444' }}>
+                    <span>
+                      Adjustment: {formatINR(row.daily_salary, 2)} × {att.deduction_days} days
+                    </span>
+                    <span>− {formatINR(row.deduction_amount)}</span>
+                  </div>
+                )}
+                {ot.adjustment_ot?.days > 0 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13, color: '#00C896' }}>
+                    <span>OT covered</span>
+                    <span>{ot.adjustment_ot.days} day(s)</span>
+                  </div>
+                )}
+                <div style={{ borderTop: '1px solid var(--border)', marginTop: 8, paddingTop: 8, display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: 15 }}>
+                  <span>Final salary</span>
+                  <span style={{ color: 'var(--accent)' }}>{formatINR(row.final_salary)}</span>
+                </div>
+              </div>
+
+              {row.transparency_details && (
+                <div style={{ marginBottom: 14, padding: 12, borderRadius: 8, background: 'rgba(255, 193, 7, 0.08)', border: '1px solid rgba(255, 193, 7, 0.25)' }}>
+                  <p style={{ fontSize: 12, fontWeight: 600, color: '#c9a227', marginBottom: 8 }}>How daily adjusts pay</p>
+                  {Object.values(row.transparency_details).map((line, i) => (
+                    <p key={i} style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 4, lineHeight: 1.4 }}>{line}</p>
                   ))}
                 </div>
               )}
-              {h.absent_dates?.length > 0 && (
-                <div style={{ marginBottom: 8, padding: 10, borderRadius: 8, background: 'rgba(255,68,68,0.08)', border: '1px solid rgba(255,68,68,0.25)' }}>
-                  <p style={{ fontSize: 12, fontWeight: 600, color: '#FF4444', marginBottom: 4 }}>Absent</p>
-                  <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{h.absent_dates.map(formatShortDate).join(' · ')}</p>
+
+              {(h.holidays?.length > 0 || h.absent_dates?.length > 0 || h.late_events?.length > 0) && (
+                <div style={{ marginBottom: 12 }}>
+                  <p style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', marginBottom: 8 }}>HIGHLIGHTS</p>
+                  {h.holidays?.length > 0 && (
+                    <div style={{ marginBottom: 8, padding: 10, borderRadius: 8, background: 'rgba(111,168,255,0.08)', border: '1px solid rgba(111,168,255,0.25)' }}>
+                      <p style={{ fontSize: 12, fontWeight: 600, color: '#6FA8FF', marginBottom: 4 }}>Paid holidays</p>
+                      {h.holidays.map((hol, i) => (
+                        <p key={i} style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{formatShortDate(hol.date)} — {hol.name}</p>
+                      ))}
+                    </div>
+                  )}
+                  {h.absent_dates?.length > 0 && (
+                    <div style={{ marginBottom: 8, padding: 10, borderRadius: 8, background: 'rgba(255,68,68,0.08)', border: '1px solid rgba(255,68,68,0.25)' }}>
+                      <p style={{ fontSize: 12, fontWeight: 600, color: '#FF4444', marginBottom: 4 }}>Absent</p>
+                      <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{h.absent_dates.map(formatShortDate).join(' · ')}</p>
+                    </div>
+                  )}
+                  {h.late_events?.length > 0 && (
+                    <div style={{ marginBottom: 8, padding: 10, borderRadius: 8, background: 'rgba(255,165,0,0.08)', border: '1px solid rgba(255,165,0,0.25)' }}>
+                      <p style={{ fontSize: 12, fontWeight: 600, color: '#FFA500', marginBottom: 4 }}>Late arrivals</p>
+                      {h.late_events.map((ev, i) => (
+                        <p key={i} style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                          {formatShortDate(ev.date)} — {ev.late_minutes}m {ev.buffered ? '(within 6m buffer)' : ''}
+                        </p>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
-              {h.late_events?.length > 0 && (
-                <div style={{ marginBottom: 8, padding: 10, borderRadius: 8, background: 'rgba(255,165,0,0.08)', border: '1px solid rgba(255,165,0,0.25)' }}>
-                  <p style={{ fontSize: 12, fontWeight: 600, color: '#FFA500', marginBottom: 4 }}>Late arrivals</p>
-                  {h.late_events.map((ev, i) => (
-                    <p key={i} style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                      {formatShortDate(ev.date)} — {ev.late_minutes}m {ev.buffered ? '(within 6m buffer)' : ''}
-                    </p>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
 
-          {row.data_quality_issues?.length > 0 && (
-            <div style={{ marginBottom: 12, padding: 10, borderRadius: 8, background: 'rgba(255,68,68,0.06)', border: '1px solid rgba(255,68,68,0.2)' }}>
-              <p style={{ fontSize: 12, fontWeight: 600, color: '#FF4444', marginBottom: 4 }}>
-                Data notes ({row.data_quality_score}% score)
-              </p>
-              {row.data_quality_issues.slice(0, 6).map((issue, i) => (
-                <p key={i} style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 2 }}>• {issue}</p>
-              ))}
-            </div>
-          )}
-
-          {row.policy_applied && (
-            <div style={{ marginBottom: 12, padding: 10, borderRadius: 8, background: 'var(--card2)', fontSize: 11, color: 'var(--text-secondary)' }}>
-              <p style={{ fontWeight: 600, marginBottom: 4 }}>Policy v{row.policy_applied.version}</p>
-              <p>{row.policy_applied.late_policy}</p>
-              <p>{row.policy_applied.ot_policy}</p>
-              <p>{row.policy_applied.daily_rate_policy}</p>
-            </div>
-          )}
-
-          {row.has_salary && (
-            <button
-              className="btn btn-secondary"
-              style={{ width: '100%', fontSize: 13 }}
-              onClick={applyBalance}
-              disabled={applying}
-            >
-              {applying ? 'Saving…' : `Save balance OT (${formatOT(ot.balance_ot)}) for next month`}
-            </button>
+              <button
+                className="btn btn-secondary"
+                style={{ width: '100%', fontSize: 13 }}
+                onClick={applyBalance}
+                disabled={applying}
+              >
+                {applying ? 'Saving…' : `Save balance OT (${formatOT(ot.balance_ot)}) for next month`}
+              </button>
+            </>
           )}
         </div>
       )}
@@ -326,10 +405,12 @@ export default function AdminPayroll() {
   const [settings, setSettings] = useState({ late_buffer_minutes: 6, late_free_allowance: 6 })
   const [loading, setLoading] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [showSalarySetup, setShowSalarySetup] = useState(true)
   const [lateBuffer, setLateBuffer] = useState('6')
   const [lateFree, setLateFree] = useState('6')
 
   const [year, monthNum] = month.split('-').map(Number)
+  const daysInMonth = daysInMonthFromParts(year, monthNum)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -373,12 +454,15 @@ export default function AdminPayroll() {
 
   const summary = data?.summary
   const employees = data?.employees || []
+  const missingSalary = useMemo(() => employees.filter(e => !e.has_salary), [employees])
 
   return (
     <div className="page">
       <div className="page-header">
         <h1 className="page-title">Salary Calculator</h1>
-        <p className="page-subtitle">v3.0 · 6-min late buffer · OT offsets absences</p>
+        <p className="page-subtitle">
+          Add monthly salary → daily = monthly ÷ {daysInMonth} days → adjust with attendance
+        </p>
       </div>
 
       <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
@@ -394,14 +478,52 @@ export default function AdminPayroll() {
         </div>
       </div>
 
-      <button
-        type="button"
-        className="btn btn-secondary"
-        style={{ width: '100%', marginBottom: 16, fontSize: 13 }}
-        onClick={() => setShowSettings(s => !s)}
-      >
-        {showSettings ? 'Hide' : 'Show'} policy (buffer {settings.late_buffer_minutes}m · {settings.late_free_allowance} late free)
-      </button>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+        <button
+          type="button"
+          className="btn btn-primary"
+          style={{ flex: 1, fontSize: 13 }}
+          onClick={() => setShowSalarySetup(s => !s)}
+        >
+          {showSalarySetup ? 'Hide' : 'Set'} monthly salaries
+          {missingSalary.length > 0 ? ` (${missingSalary.length} missing)` : ''}
+        </button>
+        <button
+          type="button"
+          className="btn btn-secondary"
+          style={{ flex: 1, fontSize: 13 }}
+          onClick={() => setShowSettings(s => !s)}
+        >
+          Policy
+        </button>
+      </div>
+
+      {showSalarySetup && !loading && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <p style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>Set monthly salary</p>
+          <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
+            Admin enters <strong>monthly</strong> pay only. System calculates{' '}
+            <strong>daily = monthly ÷ {daysInMonth}</strong> for this month, then adjusts for
+            absents, late half-days, and OT.
+          </p>
+          {missingSalary.length === 0 ? (
+            <p style={{ fontSize: 13, color: 'var(--accent)' }}>
+              All employees have a monthly salary. Tap any person below → Edit salary to change.
+            </p>
+          ) : (
+            missingSalary.map(row => (
+              <div key={row.emp_id} style={{ marginBottom: 12 }}>
+                <MonthlySalaryEditor
+                  empId={row.emp_id}
+                  empName={row.emp_name}
+                  daysInMonth={daysInMonth}
+                  onSaved={load}
+                />
+              </div>
+            ))
+          )}
+        </div>
+      )}
 
       {showSettings && (
         <div className="card" style={{ marginBottom: 16 }}>
@@ -416,7 +538,7 @@ export default function AdminPayroll() {
             </div>
           </div>
           <p style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 12 }}>
-            Daily rate = monthly ÷ calendar days. OT: 9h = 1 day, used to offset absences / late / half-days. Balance OT carries to next month.
+            Daily rate = monthly ÷ calendar days. OT: 9h = 1 day, offsets absences / late / half-days.
           </p>
           <button className="btn btn-primary" onClick={saveSettings}>Save policy</button>
         </div>
@@ -452,6 +574,7 @@ export default function AdminPayroll() {
               row={row}
               year={year}
               month={monthNum}
+              daysInMonth={daysInMonth}
               onSaved={load}
             />
           ))}

@@ -14,6 +14,8 @@ class EmployeeCreate(BaseModel):
     branch: Optional[str] = None
     designation: Optional[str] = None
     monthly_salary: Optional[float] = None
+    joining_date: Optional[str] = None
+    late_monthly_allowance: Optional[int] = None
 
 class EmployeeBulkRow(BaseModel):
     name: str
@@ -29,11 +31,16 @@ class EmployeeBulkImport(BaseModel):
 
 class EmployeeUpdate(BaseModel):
     name: Optional[str] = None
+    phone: Optional[str] = None
     role: Optional[str] = None
     department: Optional[str] = None
     branch: Optional[str] = None
     designation: Optional[str] = None
     monthly_salary: Optional[float] = None
+    joining_date: Optional[str] = None
+    late_monthly_allowance: Optional[int] = None
+    prev_ot_hours: Optional[int] = None
+    prev_ot_minutes: Optional[int] = None
 
 @router.get("")
 @router.get("/")
@@ -89,8 +96,15 @@ def create_employee(emp: EmployeeCreate, current_user: dict = Depends(require_ad
             department=emp.department or "", branch=emp.branch or "",
             designation=emp.designation or "",
         )
+        extras = {}
         if emp.monthly_salary is not None and emp.monthly_salary >= 0:
-            EmployeeSheet.update(new["id"], {"monthly_salary": round(emp.monthly_salary, 2)})
+            extras["monthly_salary"] = round(emp.monthly_salary, 2)
+        if emp.joining_date:
+            extras["joining_date"] = emp.joining_date
+        if emp.late_monthly_allowance is not None and emp.late_monthly_allowance >= 0:
+            extras["late_monthly_allowance"] = int(emp.late_monthly_allowance)
+        if extras:
+            EmployeeSheet.update(new["id"], extras)
             new = EmployeeSheet.get_by_id(new["id"]) or new
         return {**new, "department_name": new.get("department", ""), "branch_name": new.get("branch", "")}
     except ValueError as e:
@@ -99,10 +113,56 @@ def create_employee(emp: EmployeeCreate, current_user: dict = Depends(require_ad
 @router.put("/{emp_id}")
 def update_employee(emp_id: int, emp: EmployeeUpdate, current_user: dict = Depends(require_admin)):
     fields = {k: v for k, v in emp.dict().items() if v is not None}
+    if "phone" in fields:
+        phone = str(fields["phone"]).strip()
+        if not phone:
+            raise HTTPException(status_code=400, detail="Phone cannot be empty")
+        other = EmployeeSheet.get_by_phone(phone)
+        if other and int(other["id"]) != int(emp_id):
+            raise HTTPException(status_code=400, detail="Phone number already registered")
+        fields["phone"] = phone
+        # Clearing placeholder after scanner stub import
+        if phone and not phone.lower().startswith("pending-"):
+            current = EmployeeSheet.get_by_id(emp_id) or {}
+            if str(current.get("designation") or "").strip().lower() == "pending details":
+                fields.setdefault("designation", "Employee")
+    if "monthly_salary" in fields:
+        try:
+            fields["monthly_salary"] = round(float(fields["monthly_salary"]), 2)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid monthly salary")
+        if fields["monthly_salary"] < 0:
+            raise HTTPException(status_code=400, detail="Salary cannot be negative")
+    if "prev_ot_hours" in fields:
+        try:
+            fields["prev_ot_hours"] = max(0, int(fields["prev_ot_hours"]))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid OT hours")
+    if "prev_ot_minutes" in fields:
+        try:
+            fields["prev_ot_minutes"] = max(0, min(59, int(fields["prev_ot_minutes"])))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid OT minutes")
+    if "late_monthly_allowance" in fields:
+        try:
+            fields["late_monthly_allowance"] = max(0, int(fields["late_monthly_allowance"]))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid late allowance")
     updated = EmployeeSheet.update(emp_id, fields)
     if not updated:
         raise HTTPException(status_code=404, detail="Employee not found")
     return {**updated, "department_name": updated.get("department", ""), "branch_name": updated.get("branch", "")}
+
+
+@router.post("/sync-from-scanner")
+def sync_employees_from_scanner(current_user: dict = Depends(require_admin)):
+    """Pull SA-A120 user list; create stub salon employees; map scanner PINs."""
+    from utils.scanner_user_sync import sync_users_from_scanner
+
+    try:
+        return sync_users_from_scanner(branch="Salon", create_missing=True)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Scanner user sync failed: {exc}") from exc
 
 @router.delete("/{emp_id}")
 def delete_employee(emp_id: int, current_user: dict = Depends(require_admin)):

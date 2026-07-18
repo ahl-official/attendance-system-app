@@ -6,7 +6,7 @@ import os
 from datetime import datetime
 from models.sheets import AttendanceSheet, SettingsSheet, EmployeeSheet, BranchSheet, HolidaySheet
 from utils.holiday_utils import holiday_on_date
-from utils.datetime_utils import now_iso, parse_timestamp, local_date_from_timestamp
+from utils.datetime_utils import now_iso, parse_timestamp, local_date_from_timestamp, get_company_tz
 from utils.shift_utils import shift_duration_hours, overtime_hours, regular_hours, is_week_off
 from utils.branch_settings import effective_settings
 from utils.late_policy import (
@@ -45,15 +45,18 @@ def _employee_settings(emp: dict, global_settings: dict) -> dict:
 def _late_payload_for_punch_in(emp_id: int, timestamp: str, settings: dict) -> dict:
     punch_dt = parse_timestamp(timestamp, settings)
     month_punches = AttendanceSheet.for_employee_month(emp_id, punch_dt.year, punch_dt.month)
-    late_info = evaluate_punch_in_late(timestamp, settings)
-    summary = build_monthly_late_summary(month_punches, settings, punch_dt.year, punch_dt.month)
+    emp = EmployeeSheet.get_by_id(emp_id)
+    late_info = evaluate_punch_in_late(timestamp, settings, emp)
+    summary = build_monthly_late_summary(month_punches, settings, punch_dt.year, punch_dt.month, emp)
     day_detail = summary["days"].get(punch_dt.date().isoformat(), {})
     return {
         **late_info,
         "half_day_deduction": day_detail.get("half_day_deduction", False),
         "forgiven": day_detail.get("forgiven", False),
         "late_day_number": day_detail.get("late_day_number"),
-        "message": late_message_for_punch(timestamp, settings, month_punches, punch_dt.year, punch_dt.month),
+        "message": late_message_for_punch(
+            timestamp, settings, month_punches, punch_dt.year, punch_dt.month, emp
+        ),
     }
 
 def _validate_punch_sequence(emp_id: int, punch_type: str) -> None:
@@ -409,6 +412,7 @@ def today_status(current_user: dict = Depends(get_current_user)):
     ins = [p for p in punches if p["punch_type"] == "in"]
     outs = [p for p in punches if p["punch_type"] == "out"]
     punched_in = len(ins) > len(outs)
+    # App rule: day punch-in = first in; day punch-out = last out.
     punch_in = ins[0] if ins else None
     punch_out = outs[-1] if outs and not punched_in else None
 
@@ -418,8 +422,8 @@ def today_status(current_user: dict = Depends(get_current_user)):
         month_punches = AttendanceSheet.for_employee_month(
             current_user["id"], punch_dt.year, punch_dt.month
         )
-        late_info = evaluate_punch_in_late(punch_in["timestamp"], s)
-        summary = build_monthly_late_summary(month_punches, s, punch_dt.year, punch_dt.month)
+        late_info = evaluate_punch_in_late(punch_in["timestamp"], s, current_user)
+        summary = build_monthly_late_summary(month_punches, s, punch_dt.year, punch_dt.month, current_user)
         day_detail = summary["days"].get(punch_dt.date().isoformat(), {})
         late_today = {
             **late_info,
@@ -427,7 +431,7 @@ def today_status(current_user: dict = Depends(get_current_user)):
             "forgiven": day_detail.get("forgiven", False),
             "late_day_number": day_detail.get("late_day_number"),
             "message": late_message_for_punch(
-                punch_in["timestamp"], s, month_punches, punch_dt.year, punch_dt.month
+                punch_in["timestamp"], s, month_punches, punch_dt.year, punch_dt.month, current_user
             ),
         }
 
@@ -451,7 +455,7 @@ def my_late_summary(year: int, month: int, current_user: dict = Depends(get_curr
     global_s = SettingsSheet.get_all()
     s = _employee_settings(current_user, global_s)
     punches = AttendanceSheet.for_employee_month(current_user["id"], year, month)
-    return build_monthly_late_summary(punches, s, year, month)
+    return build_monthly_late_summary(punches, s, year, month, current_user)
 
 @router.get("/employee/{emp_id}/late-summary")
 def employee_late_summary(
@@ -466,7 +470,7 @@ def employee_late_summary(
     global_s = SettingsSheet.get_all()
     s = _employee_settings(emp, global_s)
     punches = AttendanceSheet.for_employee_month(emp_id, year, month)
-    return build_monthly_late_summary(punches, s, year, month)
+    return build_monthly_late_summary(punches, s, year, month, emp)
 
 @router.post("/map-raw")
 def map_raw_attendance(current_user: dict = Depends(require_admin)):
@@ -489,9 +493,17 @@ def map_raw_attendance_internal(
     if not expected or (x_map_secret or "").strip() != expected:
         raise HTTPException(status_code=401, detail="Invalid map secret")
     try:
-        return map_pending_raw_to_attendance(limit=2000)
+        result = map_pending_raw_to_attendance(limit=2000, fresh_raw=True)
+        if result.get("quota_blocked"):
+            raise HTTPException(status_code=503, detail=result.get("error") or "Sheets quota exceeded")
+        return result
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        msg = str(exc)
+        if "429" in msg or "Quota" in msg:
+            raise HTTPException(status_code=503, detail=msg) from exc
+        raise HTTPException(status_code=500, detail=msg) from exc
 
 
 @router.get("/date/{date_str}")
@@ -563,9 +575,14 @@ def attendance_by_date(
             "branch_name": emp.get("branch", ""),
             "punch_in": punch_in["timestamp"] if punch_in else None,
             "punch_out": punch_out["timestamp"] if punch_out else None,
+            "punch_in_id": punch_in.get("id") if punch_in else None,
+            "punch_out_id": punch_out.get("id") if punch_out else None,
             "punch_source": (
-                punch_in.get("status") if punch_in and punch_in.get("status") == "scanner"
-                else (punch_out.get("status") if punch_out and punch_out.get("status") == "scanner" else "mobile")
+                "admin" if (punch_in and punch_in.get("status") == "admin")
+                    or (punch_out and punch_out.get("status") == "admin")
+                else "scanner" if (punch_in and punch_in.get("status") == "scanner")
+                    or (punch_out and punch_out.get("status") == "scanner")
+                else "mobile"
             ),
             "hours_worked": hours_worked,
             "regular_hours": regular_hours(hours_worked, settings) if hours_worked is not None else None,
@@ -580,6 +597,95 @@ def attendance_by_date(
             "late_day_number": late_info.get("late_day_number"),
         })
     return result
+
+
+class AdminSetDayRequest(BaseModel):
+    emp_id: int
+    date: str  # YYYY-MM-DD
+    punch_in: Optional[str] = None  # HH:MM — omit/null to leave unchanged
+    punch_out: Optional[str] = None
+    clear_in: bool = False
+    clear_out: bool = False
+
+
+def _parse_hm(value: str) -> tuple[int, int]:
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("Time is required")
+    parts = raw.replace(".", ":").split(":")
+    if len(parts) < 2:
+        raise ValueError("Use HH:MM format")
+    h, m = int(parts[0]), int(parts[1])
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError("Invalid time")
+    return h, m
+
+
+def _admin_day_timestamp(date_str: str, time_hm: str, settings: dict) -> str:
+    h, m = _parse_hm(time_hm)
+    y, mo, d = int(date_str[:4]), int(date_str[5:7]), int(date_str[8:10])
+    tz = get_company_tz(settings)
+    return datetime(y, mo, d, h, m, 0, tzinfo=tz).isoformat(timespec="seconds")
+
+
+@router.post("/admin/set-day")
+def admin_set_day(body: AdminSetDayRequest, current_user: dict = Depends(require_admin)):
+    """Admin: set or clear punch-in / punch-out for an employee on a date."""
+    if not body.clear_in and body.punch_in is None and not body.clear_out and body.punch_out is None:
+        raise HTTPException(status_code=400, detail="Provide punch_in, punch_out, or a clear flag")
+
+    emp = EmployeeSheet.get_by_id(body.emp_id)
+    if not emp:
+        raise HTTPException(status_code=404, detail="Employee not found")
+
+    try:
+        datetime.fromisoformat(body.date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid date") from exc
+
+    settings = SettingsSheet.get_all()
+    in_ts = out_ts = None
+    try:
+        if body.punch_in is not None and not body.clear_in:
+            in_ts = _admin_day_timestamp(body.date, body.punch_in, settings)
+        if body.punch_out is not None and not body.clear_out:
+            out_ts = _admin_day_timestamp(body.date, body.punch_out, settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if in_ts and out_ts and parse_timestamp(out_ts, settings) <= parse_timestamp(in_ts, settings):
+        raise HTTPException(status_code=400, detail="Punch out must be after punch in")
+
+    deleted_in = deleted_out = 0
+    punch_in_row = punch_out_row = None
+
+    if body.clear_in or in_ts is not None:
+        deleted_in = AttendanceSheet.delete_employee_day_punches(body.emp_id, body.date, ["in"])
+    if body.clear_out or out_ts is not None:
+        deleted_out = AttendanceSheet.delete_employee_day_punches(body.emp_id, body.date, ["out"])
+
+    if in_ts is not None:
+        punch_in_row = AttendanceSheet.add(
+            body.emp_id, emp.get("name", ""), "in", in_ts, 0, 0, "admin", 0,
+        )
+    if out_ts is not None:
+        punch_out_row = AttendanceSheet.add(
+            body.emp_id, emp.get("name", ""), "out", out_ts, 0, 0, "admin", 0,
+        )
+
+    return {
+        "ok": True,
+        "emp_id": body.emp_id,
+        "date": body.date,
+        "deleted_in": deleted_in,
+        "deleted_out": deleted_out,
+        "punch_in": punch_in_row,
+        "punch_out": punch_out_row,
+        "cleared_in": body.clear_in,
+        "cleared_out": body.clear_out,
+        "edited_by": current_user.get("name") or current_user.get("phone") or "admin",
+    }
+
 
 @router.get("/employee/{emp_id}/month")
 def employee_month(emp_id: int, year: int, month: int, current_user: dict = Depends(require_admin)):

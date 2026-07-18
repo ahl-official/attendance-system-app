@@ -5,6 +5,9 @@ import AdminAttendance from './AdminAttendance'
 import AdminReports from './AdminReports'
 import AdminPayroll from './AdminPayroll'
 import AdminSettings from './AdminSettings'
+import AdminDeductions from './AdminDeductions'
+import AdminLifecycle from './AdminLifecycle'
+import AdminWhatsApp from './AdminWhatsApp'
 
 const TABS = [
   {
@@ -42,15 +45,15 @@ const TABS = [
     </svg>
   },
   {
-    id: 'reports', label: 'Reports',
+    id: 'lifecycle', label: 'Life',
     icon: (a) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-      <polyline points="14,2 14,8 20,8"/>
-      {a ? <><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="15" y2="17"/></> : <><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="12" y2="17"/></>}
+      <circle cx="12" cy="12" r="9"/>
+      <polyline points="12,7 12,12 15,14"/>
+      {a && <circle cx="12" cy="12" r="3" fill="currentColor" opacity="0.25"/>}
     </svg>
   },
   {
-    id: 'settings', label: 'Settings',
+    id: 'settings', label: 'More',
     icon: (a) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
       <circle cx="12" cy="12" r="3" fill={a ? 'currentColor' : 'none'} fillOpacity={a ? 0.3 : 0}/>
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
@@ -60,6 +63,7 @@ const TABS = [
 
 export default function AdminApp() {
   const [tab, setTab] = useState('punch')
+  const [moreView, setMoreView] = useState('settings') // settings | deductions | reports | whatsapp
 
   return (
     <div className="app-shell">
@@ -68,8 +72,39 @@ export default function AdminApp() {
         {tab === 'staff' && <AdminStaff />}
         {tab === 'attendance' && <AdminAttendance />}
         {tab === 'payroll' && <AdminPayroll />}
-        {tab === 'reports' && <AdminReports />}
-        {tab === 'settings' && <AdminSettings />}
+        {tab === 'lifecycle' && <AdminLifecycle />}
+        {tab === 'settings' && (
+          <div>
+            <div style={{ display: 'flex', gap: 8, padding: '12px 16px 0', flexWrap: 'wrap' }}>
+              {[
+                { id: 'settings', label: 'Settings' },
+                { id: 'deductions', label: 'Deductions' },
+                { id: 'whatsapp', label: 'WhatsApp' },
+                { id: 'reports', label: 'Reports' },
+              ].map(v => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => setMoreView(v.id)}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: 8,
+                    fontSize: 12,
+                    fontWeight: 600,
+                    background: moreView === v.id ? 'var(--accent)' : 'var(--card2)',
+                    color: moreView === v.id ? '#fff' : 'var(--text)',
+                  }}
+                >
+                  {v.label}
+                </button>
+              ))}
+            </div>
+            {moreView === 'settings' && <AdminSettings />}
+            {moreView === 'deductions' && <AdminDeductions />}
+            {moreView === 'whatsapp' && <AdminWhatsApp />}
+            {moreView === 'reports' && <AdminReports />}
+          </div>
+        )}
       </div>
 
       <nav className="bottom-nav">

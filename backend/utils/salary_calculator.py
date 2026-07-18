@@ -19,11 +19,13 @@ import calendar
 from datetime import date
 from typing import Any, Optional
 
-from models.sheets import AttendanceSheet, BranchSheet, HolidaySheet, SettingsSheet
+from models.sheets import AttendanceSheet, BranchSheet, HolidaySheet, SettingsSheet, DeductionSheet, WaApprovalSheet
 from utils.branch_settings import effective_settings
 from utils.datetime_utils import parse_timestamp
 from utils.holiday_utils import holiday_on_date
 from utils.shift_utils import is_week_off, parse_working_days
+from utils.late_policy import get_late_policy, evaluate_punch_in_late
+from utils.waha_config import get_waha_settings
 
 # v3.0 policy constants
 LATE_BUFFER_MINUTES = 6
@@ -129,7 +131,12 @@ def compute_employee_payroll(
         month_holidays = HolidaySheet.all(month=f"{year}-{month:02d}")
 
     late_buffer = payroll_settings["late_buffer_minutes"]
-    late_free = payroll_settings["late_free_allowance"]
+    policy = get_late_policy(emp_settings, emp)
+    if policy["type"] == "salon":
+        late_free = 0
+        late_buffer = 0
+    else:
+        late_free = int(policy["monthly_allowance"])
 
     present_days = 0
     absent_days = 0
@@ -137,6 +144,8 @@ def compute_employee_payroll(
     late_days = 0
     holiday_days = 0
     week_off_days = 0
+    unapproved_penalty_days = 0.0
+    approved_leave_days = 0.0
 
     current_ot_minutes = 0
     week_off_ot_minutes = 0
@@ -147,6 +156,19 @@ def compute_employee_payroll(
     absent_dates: list[str] = []
     late_events: list[dict] = []
     overtime_day_events: list[dict] = []
+
+    wa_settings = get_waha_settings()
+    branch_name = str(emp.get("branch") or emp.get("branch_name") or "").strip().lower()
+    is_salon = (
+        "salon" in branch_name
+        or str(emp_settings.get("late_policy_type") or "").lower() == "salon"
+    )
+    # WhatsApp approval + unapproved 2-day cut: Salon only (not Back Office)
+    wa_prod = wa_settings.get("mode") == "PROD" and is_salon
+    unapproved_cut = float(wa_settings.get("unapproved_penalty_days") or 2)
+    approvals = (
+        WaApprovalSheet.for_employee_month(emp_id, year, month) if is_salon else {}
+    )
 
     for d in range(1, days_in_month + 1):
         key = f"{year}-{month:02d}-{d:02d}"
@@ -175,8 +197,30 @@ def compute_employee_payroll(
         # Late (working days only, not week-off/holiday unless they punched)
         late_mins = 0
         if info and info.get("in") and not week_off and not holiday:
-            late_mins = _late_minutes(info["in"], emp_settings)
-            if late_mins > late_buffer:
+            late_info = evaluate_punch_in_late(info["in"], emp_settings, emp)
+            late_mins = int(late_info.get("raw_late_minutes") or 0)
+            if policy["type"] == "salon":
+                # Count only >1h late toward half-day deduction days
+                if late_info.get("salon_half_day"):
+                    late_days += 1
+                    late_events.append({
+                        "date": key,
+                        "late_minutes": late_mins,
+                        "buffered": False,
+                    })
+                    calculation_steps.append(
+                        f"{key}: Salon late {late_mins}m (>60m) = HALF-DAY LATE"
+                    )
+                elif late_mins > 0:
+                    late_events.append({
+                        "date": key,
+                        "late_minutes": late_mins,
+                        "buffered": True,
+                    })
+                    calculation_steps.append(
+                        f"{key}: Salon late {late_mins}m (≤60m) = OK"
+                    )
+            elif late_mins > late_buffer:
                 late_days += 1
                 late_events.append({
                     "date": key,
@@ -239,6 +283,36 @@ def compute_employee_payroll(
             continue
 
         # Working day
+        approval = approvals.get(key)
+        if approval:
+            leave_type = str(approval.get("type") or "full_day")
+            if leave_type == "half_day":
+                half_days += 1
+                approved_leave_days += 0.5
+                calculation_steps.append(
+                    f"{key}: WhatsApp approved HALF-DAY"
+                    + (f" ({approval.get('reason')})" if approval.get("reason") else "")
+                    + " → 0.5 day"
+                )
+            else:
+                absent_days += 1
+                absent_dates.append(key)
+                approved_leave_days += 1.0
+                calculation_steps.append(
+                    f"{key}: WhatsApp approved FULL-DAY OFF"
+                    + (f" ({approval.get('reason')})" if approval.get("reason") else "")
+                    + " → 1 day"
+                )
+            # Worked time on approved leave day still counts toward OT
+            if worked_minutes > 0:
+                current_ot_minutes += worked_minutes
+                overtime_day_events.append({
+                    "date": key,
+                    "kind": "approved_leave_work",
+                    "minutes": worked_minutes,
+                })
+            continue
+
         if worked_minutes >= MIN_PRESENT_MINUTES:
             # Present (≥4.5h). OT only beyond 9h (legacy Excel Present path).
             present_days += 1
@@ -264,16 +338,31 @@ def compute_employee_payroll(
                 "kind": "short_day",
                 "minutes": worked_minutes,
             })
-            data_quality_issues.append(
-                f"{key}: <4.5h worked ({worked_minutes // 60}h {worked_minutes % 60}m) → Absent + OT"
-            )
-            calculation_steps.append(
-                f"{key}: <4.5h worked → Absent + OT ({worked_minutes // 60}h {worked_minutes % 60}m)"
-            )
+            if wa_prod:
+                extra = max(0.0, unapproved_cut - 1.0)
+                unapproved_penalty_days += extra
+                calculation_steps.append(
+                    f"{key}: <4.5h + no WhatsApp approval → {unapproved_cut:g}-day pay cut "
+                    f"(+ OT {worked_minutes // 60}h {worked_minutes % 60}m)"
+                )
+            else:
+                data_quality_issues.append(
+                    f"{key}: <4.5h worked ({worked_minutes // 60}h {worked_minutes % 60}m) → Absent + OT"
+                )
+                calculation_steps.append(
+                    f"{key}: <4.5h worked → Absent + OT ({worked_minutes // 60}h {worked_minutes % 60}m)"
+                )
         else:
             absent_days += 1
             absent_dates.append(key)
-            calculation_steps.append(f"{key}: Absent")
+            if wa_prod:
+                extra = max(0.0, unapproved_cut - 1.0)
+                unapproved_penalty_days += extra
+                calculation_steps.append(
+                    f"{key}: Absent + no WhatsApp approval → {unapproved_cut:g}-day pay cut"
+                )
+            else:
+                calculation_steps.append(f"{key}: Absent")
 
     # Previous OT carry-forward
     prev_ot_total = _prev_ot_minutes(emp)
@@ -293,7 +382,13 @@ def compute_employee_payroll(
             f"Late deduction: {late_days} late ≤ {late_free} free = 0"
         )
 
-    base_deduction_days = absent_days + late_deduction_days + (half_days * 0.5)
+    base_deduction_days = (
+        absent_days
+        + late_deduction_days
+        + (half_days * 0.5)
+        + unapproved_penalty_days
+    )
+    # Note: approved half_days already counted via half_days*0.5; approved full days via absent_days
     # OT day-units offset base deductions (fractional OK)
     adjustment_ot_days = min(float(overtime_day_units), base_deduction_days)
     deduction_days = max(0.0, base_deduction_days - adjustment_ot_days)
@@ -303,7 +398,16 @@ def compute_employee_payroll(
 
     daily_salary = (monthly_salary / days_in_month) if days_in_month and monthly_salary else 0.0
     deduction_amount = round(daily_salary * deduction_days, 2)
-    final_salary = round(monthly_salary - deduction_amount, 2) if monthly_salary else None
+    manual_deductions = DeductionSheet.month_total(emp_id, year, month)
+    final_salary = (
+        round(monthly_salary - deduction_amount - manual_deductions, 2)
+        if monthly_salary
+        else None
+    )
+    if manual_deductions:
+        calculation_steps.append(
+            f"Manual deductions: ₹{manual_deductions:,.2f}"
+        )
 
     prev_ot = _ot_parts(prev_ot_total)
     current_ot = _ot_parts(current_ot_minutes)
@@ -323,7 +427,8 @@ def compute_employee_payroll(
         ),
         "base_deduction_calculation": (
             f"Base Deductions = Absent({absent_days}) + Late({late_deduction_days}) "
-            f"+ Half({half_days}×0.5) = {base_deduction_days} days"
+            f"+ Half({half_days}×0.5) + UnapprovedWA({unapproved_penalty_days}) "
+            f"= {base_deduction_days} days"
         ),
         "ot_available_calculation": (
             f"Total OT = Previous({prev_ot['hours']}h {prev_ot['minutes']}m) + "
@@ -441,8 +546,9 @@ def compute_employee_payroll(
         "absent_deduction": round(daily_salary * absent_days, 2),
         "late_deduction": round(daily_salary * late_deduction_days, 2),
         "overtime_pay": 0.0,  # v3 uses OT as day-offset, not cash add-on
-        "total_deductions": deduction_amount,
-        "deduction_amount": deduction_amount,
+        "manual_deductions": manual_deductions,
+        "total_deductions": round(deduction_amount + manual_deductions, 2),
+        "deduction_amount": round(deduction_amount + manual_deductions, 2),
         "deduction_days": round(deduction_days, 2),
         "gross_salary": monthly_salary,
         "net_salary": final_salary,

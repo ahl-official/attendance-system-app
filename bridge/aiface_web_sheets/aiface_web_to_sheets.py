@@ -269,8 +269,20 @@ class AiFaceClient:
         self.session.cookies.set(
             "deviceid", "1", domain=settings.device_ip, path="/"
         )
+        self._session_ready = False
+
+    def _ensure_session(self) -> None:
+        if self._session_ready:
+            return
+        base = f"http://{self.settings.device_ip}"
+        try:
+            self.session.get(f"{base}/logview.html", timeout=self.settings.request_timeout)
+        except Exception:
+            pass
+        self._session_ready = True
 
     def get_logs(self, index: int) -> Dict[str, Any]:
+        self._ensure_session()
         response = self.session.post(
             self.settings.device_api_url,
             json={
@@ -279,7 +291,19 @@ class AiFaceClient:
                 "index": int(index),
             },
             timeout=self.settings.request_timeout,
+            allow_redirects=False,
         )
+        # Some LAN gateways (e.g. 192.168.5.1) redirect HTTP→HTTPS; never follow that.
+        if response.status_code in (301, 302, 303, 307, 308):
+            loc = response.headers.get("Location", "")
+            raise RuntimeError(
+                f"Device API redirected to {loc or 'unknown'} — "
+                f"check AIFACE_IP is the scanner, not the router."
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Device API HTTP {response.status_code}: {response.text[:300]}"
+            )
         response.raise_for_status()
 
         try:

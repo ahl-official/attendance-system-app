@@ -440,8 +440,8 @@ function BranchRulesManager() {
                         },
                       }))
                     }}>
-                    <option value="office">Office — 15min grace, 6 late days/month forgiven</option>
-                    <option value="salon">Salon — zero tolerance, instant half-day</option>
+                    <option value="office">Office — 15min grace, 6/10 late days/month forgiven</option>
+                    <option value="salon">Salon — half-day only if over 1 hour late</option>
                   </select>
                 </div>
                 {form.late_policy_type === 'office' && (
@@ -599,9 +599,38 @@ function EmployeeManager() {
   const [branches, setBranches] = useState([])
   const [departments, setDepartments] = useState([])
   const [showForm, setShowForm] = useState(false)
-  const [form, setForm] = useState({ name: '', phone: '', designation: '', role: 'employee', department: '', branch: '', monthly_salary: '' })
+  const [form, setForm] = useState({
+    name: '', phone: '', designation: '', role: 'employee', department: '', branch: '',
+    monthly_salary: '', joining_date: '', late_monthly_allowance: '6',
+  })
   const [loading, setLoading] = useState(false)
   const [search, setSearch] = useState('')
+  const [editSalaryId, setEditSalaryId] = useState(null)
+  const [editSalaryVal, setEditSalaryVal] = useState('')
+  const [editOtH, setEditOtH] = useState('0')
+  const [editOtM, setEditOtM] = useState('0')
+  const [savingSalary, setSavingSalary] = useState(false)
+  const [editPhoneId, setEditPhoneId] = useState(null)
+  const [editPhoneVal, setEditPhoneVal] = useState('')
+  const [savingPhone, setSavingPhone] = useState(false)
+  const [editMetaId, setEditMetaId] = useState(null)
+  const [editJoinVal, setEditJoinVal] = useState('')
+  const [editLateVal, setEditLateVal] = useState('6')
+  const [savingMeta, setSavingMeta] = useState(false)
+  const [syncingScanner, setSyncingScanner] = useState(false)
+
+  const previewDaily = (() => {
+    const m = parseFloat(form.monthly_salary)
+    if (!m || Number.isNaN(m)) return null
+    const days = new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0).getDate()
+    return m / days
+  })()
+
+  const isPendingDetails = (emp) => {
+    const phone = String(emp.phone || '')
+    const designation = String(emp.designation || '').toLowerCase()
+    return phone.toLowerCase().startsWith('pending-') || designation === 'pending details'
+  }
 
   const load = () => Promise.all([
     api.getEmployees().then(setEmployees),
@@ -610,6 +639,25 @@ function EmployeeManager() {
   ]).catch(() => {})
 
   useEffect(() => { load() }, [])
+
+  const syncFromScanner = async () => {
+    setSyncingScanner(true)
+    try {
+      const result = await api.syncEmployeesFromScanner()
+      await load()
+      const created = result?.created_stubs ?? 0
+      const mapped = result?.mapped_existing ?? 0
+      toast(
+        created
+          ? `Scanner sync: ${created} new staff stub(s), ${mapped} linked. Add phone & salary below.`
+          : `Scanner sync done — ${mapped} linked, no new stubs.`,
+        'success'
+      )
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+    setSyncingScanner(false)
+  }
 
   const handleAdd = async () => {
     if (!form.name || !form.phone) { toast('Name and phone are required', 'error'); return }
@@ -620,13 +668,92 @@ function EmployeeManager() {
         department: form.department || null,
         branch: form.branch || null,
         monthly_salary: form.monthly_salary ? parseFloat(form.monthly_salary) : null,
+        joining_date: form.joining_date || null,
+        late_monthly_allowance: form.late_monthly_allowance !== ''
+          ? parseInt(form.late_monthly_allowance, 10)
+          : 6,
       })
       setEmployees(prev => [...prev, emp])
-      setForm({ name: '', phone: '', designation: '', role: 'employee', department: '', branch: '', monthly_salary: '' })
+      setForm({
+        name: '', phone: '', designation: '', role: 'employee', department: '', branch: '',
+        monthly_salary: '', joining_date: '', late_monthly_allowance: '6',
+      })
       setShowForm(false)
       toast('Employee added', 'success')
     } catch (e) { toast(e.message, 'error') }
     setLoading(false)
+  }
+
+  const saveInlineSalary = async (empId) => {
+    const val = parseFloat(editSalaryVal)
+    if (Number.isNaN(val) || val < 0) {
+      toast('Enter a valid monthly salary', 'error')
+      return
+    }
+    const otH = parseInt(editOtH, 10)
+    const otM = parseInt(editOtM, 10)
+    if (Number.isNaN(otH) || otH < 0 || Number.isNaN(otM) || otM < 0 || otM > 59) {
+      toast('OT hours ≥ 0 and minutes 0–59', 'error')
+      return
+    }
+    setSavingSalary(true)
+    try {
+      await api.setEmployeeSalary(empId, {
+        monthly_salary: val,
+        prev_ot_hours: otH,
+        prev_ot_minutes: otM,
+      })
+      setEmployees(prev => prev.map(e => e.id === empId ? {
+        ...e,
+        monthly_salary: val,
+        prev_ot_hours: otH,
+        prev_ot_minutes: otM,
+      } : e))
+      setEditSalaryId(null)
+      toast('Salary & OT saved', 'success')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+    setSavingSalary(false)
+  }
+
+  const saveInlinePhone = async (empId) => {
+    const phone = String(editPhoneVal || '').trim()
+    if (!/^\d{10}$/.test(phone)) {
+      toast('Enter a valid 10-digit mobile number', 'error')
+      return
+    }
+    setSavingPhone(true)
+    try {
+      const updated = await api.updateEmployee(empId, { phone })
+      setEmployees(prev => prev.map(e => e.id === empId ? { ...e, ...updated } : e))
+      setEditPhoneId(null)
+      toast('Phone saved', 'success')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+    setSavingPhone(false)
+  }
+
+  const saveInlineMeta = async (empId) => {
+    const late = parseInt(editLateVal, 10)
+    if (Number.isNaN(late) || late < 0) {
+      toast('Late allowance must be 0 or more', 'error')
+      return
+    }
+    setSavingMeta(true)
+    try {
+      const updated = await api.updateEmployee(empId, {
+        joining_date: editJoinVal || null,
+        late_monthly_allowance: late,
+      })
+      setEmployees(prev => prev.map(e => e.id === empId ? { ...e, ...updated } : e))
+      setEditMetaId(null)
+      toast('Joining date & late allowance saved', 'success')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+    setSavingMeta(false)
   }
 
   const handleDelete = async (id) => {
@@ -650,9 +777,20 @@ function EmployeeManager() {
         <input placeholder="Search employees..." value={search} onChange={e => setSearch(e.target.value)} />
       </div>
 
-      <button className="btn btn-secondary" onClick={() => setShowForm(s => !s)} style={{ marginBottom: 16 }}>
+      <button className="btn btn-secondary" onClick={() => setShowForm(s => !s)} style={{ marginBottom: 12 }}>
         {showForm ? '✕ Cancel' : '+ Add Employee'}
       </button>
+      <button
+        className="btn btn-secondary"
+        onClick={syncFromScanner}
+        disabled={syncingScanner}
+        style={{ marginBottom: 16, marginLeft: 8 }}
+      >
+        {syncingScanner ? 'Syncing…' : '↻ Sync from scanner'}
+      </button>
+      <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: -8, marginBottom: 16 }}>
+        Sync imports salon faces from the SA-A120. New people appear as stubs — add phone &amp; salary below.
+      </p>
 
       {showForm && (
         <div className="card fade-in" style={{ marginBottom: 16 }}>
@@ -661,6 +799,8 @@ function EmployeeManager() {
             { key: 'phone', label: 'Mobile Number', type: 'tel', placeholder: '10-digit number' },
             { key: 'designation', label: 'Designation', type: 'text', placeholder: 'e.g. Software Engineer' },
             { key: 'monthly_salary', label: 'Monthly Salary (₹)', type: 'number', placeholder: 'e.g. 25000' },
+            { key: 'joining_date', label: 'Joining date', type: 'date', placeholder: '' },
+            { key: 'late_monthly_allowance', label: 'Late days / month (office)', type: 'number', placeholder: '6' },
           ].map(f => (
             <div className="input-group" key={f.key}>
               <label className="input-label">{f.label}</label>
@@ -668,6 +808,12 @@ function EmployeeManager() {
                 onChange={e => setForm(p => ({ ...p, [f.key]: e.target.value }))} />
             </div>
           ))}
+          {previewDaily != null && (
+            <p style={{ fontSize: 12, color: 'var(--accent)', marginTop: -8, marginBottom: 12 }}>
+              Daily rate preview ≈ ₹{previewDaily.toLocaleString('en-IN', { maximumFractionDigits: 2 })}/day
+              (monthly ÷ days in this month). Attendance deductions adjust from this.
+            </p>
+          )}
           <div style={{ display: 'flex', gap: 8 }}>
             <div className="input-group" style={{ flex: 1, marginBottom: 0 }}>
               <label className="input-label">Department</label>
@@ -699,21 +845,154 @@ function EmployeeManager() {
 
       {filtered.map(emp => {
         const initials = emp.name.split(' ').map(w => w[0]).join('').toUpperCase().slice(0, 2)
+        const editing = editSalaryId === emp.id
+        const editingPhone = editPhoneId === emp.id
+        const editingMeta = editMetaId === emp.id
+        const pending = isPendingDetails(emp)
         return (
-          <div key={emp.id} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '12px 0', borderBottom: '1px solid var(--border)' }}>
-            <div className="avatar avatar-sm">{initials}</div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <p style={{ fontSize: 14, fontWeight: 600 }}>{emp.name}</p>
-              <p style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                {emp.phone} · {emp.role === 'admin' ? <span style={{ color: 'var(--accent)' }}>Admin</span> : 'Employee'}
-                {emp.monthly_salary ? ` · ₹${Number(emp.monthly_salary).toLocaleString('en-IN')}/mo` : ''}
-              </p>
+          <div key={emp.id} style={{ padding: '12px 0', borderBottom: '1px solid var(--border)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div className="avatar avatar-sm">{initials}</div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <p style={{ fontSize: 14, fontWeight: 600 }}>
+                  {emp.name}
+                  {pending ? (
+                    <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 600, color: 'var(--accent)' }}>
+                      Needs details
+                    </span>
+                  ) : null}
+                </p>
+                <p style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                  {emp.phone} · {emp.role === 'admin' ? <span style={{ color: 'var(--accent)' }}>Admin</span> : 'Employee'}
+                  {emp.monthly_salary ? ` · ₹${Number(emp.monthly_salary).toLocaleString('en-IN')}/mo` : ' · No salary'}
+                  {emp.joining_date ? ` · Joined ${emp.joining_date}` : ''}
+                  {emp.late_monthly_allowance != null && emp.late_monthly_allowance !== ''
+                    ? ` · Late ${emp.late_monthly_allowance}/mo`
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditPhoneId(editingPhone ? null : emp.id)
+                  setEditPhoneVal(String(emp.phone || '').startsWith('pending-') ? '' : String(emp.phone || ''))
+                  setEditSalaryId(null)
+                  setEditMetaId(null)
+                }}
+                style={{ color: 'var(--accent)', padding: 6, flexShrink: 0, fontSize: 12, fontWeight: 600 }}
+              >
+                {editingPhone ? 'Cancel' : 'Phone'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditSalaryId(editing ? null : emp.id)
+                  setEditSalaryVal(String(emp.monthly_salary || ''))
+                  setEditOtH(String(emp.prev_ot_hours ?? 0))
+                  setEditOtM(String(emp.prev_ot_minutes ?? 0))
+                  setEditPhoneId(null)
+                  setEditMetaId(null)
+                }}
+                style={{ color: 'var(--accent)', padding: 6, flexShrink: 0, fontSize: 12, fontWeight: 600 }}
+              >
+                {editing ? 'Cancel' : 'Salary'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const open = editMetaId !== emp.id
+                  setEditMetaId(open ? emp.id : null)
+                  setEditJoinVal(String(emp.joining_date || '').slice(0, 10))
+                  setEditLateVal(String(emp.late_monthly_allowance ?? 6))
+                  setEditPhoneId(null)
+                  setEditSalaryId(null)
+                }}
+                style={{ color: 'var(--accent)', padding: 6, flexShrink: 0, fontSize: 12, fontWeight: 600 }}
+              >
+                {editingMeta ? 'Cancel' : 'Join'}
+              </button>
+              <button onClick={() => handleDelete(emp.id)} style={{ color: 'var(--accent-red)', padding: 6, flexShrink: 0 }}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                  <polyline points="3,6 5,6 21,6"/><path d="M19,6v14a2,2,0,0,1-2,2H7a2,2,0,0,1-2-2V6m3,0V4a1,1,0,0,1,1-1h4a1,1,0,0,1,1,1v2"/>
+                </svg>
+              </button>
             </div>
-            <button onClick={() => handleDelete(emp.id)} style={{ color: 'var(--accent-red)', padding: 6, flexShrink: 0 }}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                <polyline points="3,6 5,6 21,6"/><path d="M19,6v14a2,2,0,0,1-2,2H7a2,2,0,0,1-2-2V6m3,0V4a1,1,0,0,1,1-1h4a1,1,0,0,1,1,1v2"/>
-              </svg>
-            </button>
+            {editingPhone && (
+              <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'flex-end' }}>
+                <div className="input-group" style={{ flex: 1, marginBottom: 0 }}>
+                  <label className="input-label">Mobile number</label>
+                  <input
+                    className="input-field"
+                    type="tel"
+                    value={editPhoneVal}
+                    onChange={e => setEditPhoneVal(e.target.value)}
+                    placeholder="10-digit number"
+                  />
+                </div>
+                <button className="btn btn-primary" onClick={() => saveInlinePhone(emp.id)} disabled={savingPhone} style={{ flexShrink: 0 }}>
+                  {savingPhone ? '…' : 'Save'}
+                </button>
+              </div>
+            )}
+            {editing && (
+              <div style={{ marginTop: 10 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+                  <div className="input-group" style={{ flex: 1, minWidth: 140, marginBottom: 0 }}>
+                    <label className="input-label">Monthly salary (₹)</label>
+                    <input
+                      className="input-field"
+                      type="number"
+                      min="0"
+                      step="100"
+                      value={editSalaryVal}
+                      onChange={e => setEditSalaryVal(e.target.value)}
+                      placeholder="e.g. 25000"
+                    />
+                  </div>
+                  <div className="input-group" style={{ width: 90, marginBottom: 0 }}>
+                    <label className="input-label">OT hrs</label>
+                    <input className="input-field" type="number" min="0" value={editOtH} onChange={e => setEditOtH(e.target.value)} />
+                  </div>
+                  <div className="input-group" style={{ width: 90, marginBottom: 0 }}>
+                    <label className="input-label">OT mins</label>
+                    <input className="input-field" type="number" min="0" max="59" value={editOtM} onChange={e => setEditOtM(e.target.value)} />
+                  </div>
+                  <button className="btn btn-primary" onClick={() => saveInlineSalary(emp.id)} disabled={savingSalary} style={{ flexShrink: 0 }}>
+                    {savingSalary ? '…' : 'Save'}
+                  </button>
+                </div>
+                <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}>
+                  Carry-forward OT adjusts payroll absents/late cuts (9h = 1 day).
+                </p>
+              </div>
+            )}
+            {editingMeta && (
+              <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+                <div className="input-group" style={{ flex: 1, minWidth: 140, marginBottom: 0 }}>
+                  <label className="input-label">Joining date</label>
+                  <input
+                    className="input-field"
+                    type="date"
+                    value={editJoinVal}
+                    onChange={e => setEditJoinVal(e.target.value)}
+                  />
+                </div>
+                <div className="input-group" style={{ flex: 1, minWidth: 120, marginBottom: 0 }}>
+                  <label className="input-label">Late days / month</label>
+                  <input
+                    className="input-field"
+                    type="number"
+                    min="0"
+                    value={editLateVal}
+                    onChange={e => setEditLateVal(e.target.value)}
+                    placeholder="6 or 10"
+                  />
+                </div>
+                <button className="btn btn-primary" onClick={() => saveInlineMeta(emp.id)} disabled={savingMeta} style={{ flexShrink: 0 }}>
+                  {savingMeta ? '…' : 'Save'}
+                </button>
+              </div>
+            )}
           </div>
         )
       })}

@@ -17,7 +17,7 @@ class PayrollSettingsUpdate(BaseModel):
 
 
 class EmployeeSalaryUpdate(BaseModel):
-    monthly_salary: float
+    monthly_salary: Optional[float] = None
     prev_ot_hours: Optional[int] = None
     prev_ot_minutes: Optional[int] = None
 
@@ -79,20 +79,24 @@ def set_employee_salary(
     body: EmployeeSalaryUpdate,
     current_user: dict = Depends(require_admin),
 ):
-    if body.monthly_salary < 0:
-        raise HTTPException(status_code=400, detail="Salary cannot be negative")
-    fields = {"monthly_salary": round(body.monthly_salary, 2)}
+    fields = {}
+    if body.monthly_salary is not None:
+        if body.monthly_salary < 0:
+            raise HTTPException(status_code=400, detail="Salary cannot be negative")
+        fields["monthly_salary"] = round(float(body.monthly_salary), 2)
     if body.prev_ot_hours is not None:
         fields["prev_ot_hours"] = max(0, int(body.prev_ot_hours))
     if body.prev_ot_minutes is not None:
         fields["prev_ot_minutes"] = max(0, min(59, int(body.prev_ot_minutes)))
+    if not fields:
+        raise HTTPException(status_code=400, detail="No salary or OT fields to update")
     updated = EmployeeSheet.update(emp_id, fields)
     if not updated:
         raise HTTPException(status_code=404, detail="Employee not found")
     return {
         "success": True,
         "emp_id": emp_id,
-        "monthly_salary": fields["monthly_salary"],
+        "monthly_salary": updated.get("monthly_salary", fields.get("monthly_salary")),
         "prev_ot_hours": updated.get("prev_ot_hours", fields.get("prev_ot_hours", 0)),
         "prev_ot_minutes": updated.get("prev_ot_minutes", fields.get("prev_ot_minutes", 0)),
     }

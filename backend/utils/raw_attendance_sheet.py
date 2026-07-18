@@ -58,9 +58,13 @@ def append_scanner_rows(rows: list[dict], *, device_sn: str = "AYTD26044332") ->
 
     day_counts: dict[str, int] = {}
     try:
-        for r in ws.get_all_records():
-            pin = str(r.get("Employee_ID") or "").strip()
-            day = str(r.get("Punch_Date") or str(r.get("Punch_Timestamp") or "")[:10]).strip()
+        # Only scan recent rows for in/out sequencing (avoid full-sheet read every punch).
+        vals = ws.get_all_values()
+        for row in vals[-400:]:
+            if len(row) < 5:
+                continue
+            pin = str(row[2] if len(row) > 2 else "").strip()
+            day = str(row[5] if len(row) > 5 else row[4][:10] if len(row) > 4 else "").strip()
             if pin and day:
                 key = f"{pin}|{day}"
                 day_counts[key] = day_counts.get(key, 0) + 1
@@ -107,5 +111,10 @@ def append_scanner_rows(rows: list[dict], *, device_sn: str = "AYTD26044332") ->
 
     if to_write:
         ws.append_rows(to_write, value_input_option="USER_ENTERED")
+        try:
+            from models.sheets import _invalidate_sheet_cache
+            _invalidate_sheet_cache(RAW_TAB)
+        except Exception:
+            pass
 
     return {"inserted": len(to_write), "duplicates": duplicates, "received": len(rows)}

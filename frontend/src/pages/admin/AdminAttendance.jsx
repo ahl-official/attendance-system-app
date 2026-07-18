@@ -1,9 +1,15 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { api } from '../../utils/api'
 import { format, parseISO } from 'date-fns'
-import { formatLocalTime, todayIST } from '../../utils/datetime'
+import { formatLocalTime, todayIST, getISTParts, parseTimestamp } from '../../utils/datetime'
 import { cleanAdminDayRows } from '../../utils/attendanceClean'
 import { useToast } from '../../context/ToastContext'
+
+function isoToHm(iso) {
+  const p = getISTParts(parseTimestamp(iso))
+  if (!p) return ''
+  return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`
+}
 
 export default function AdminAttendance() {
   const today = todayIST()
@@ -15,6 +21,10 @@ export default function AdminAttendance() {
   const [departments, setDepartments] = useState([])
   const [branches, setBranches] = useState([])
   const [showAll, setShowAll] = useState(false)
+  const [editRow, setEditRow] = useState(null)
+  const [editIn, setEditIn] = useState('')
+  const [editOut, setEditOut] = useState('')
+  const [saving, setSaving] = useState(false)
   const toast = useToast()
 
   useEffect(() => {
@@ -40,10 +50,10 @@ export default function AdminAttendance() {
 
   // Auto-refresh today's attendance while admin page is open (keep light for Sheets quota)
   useEffect(() => {
-    if (date !== today) return
+    if (date !== today || editRow) return
     const interval = setInterval(load, 15000)
     return () => clearInterval(interval)
-  }, [date, today, load])
+  }, [date, today, load, editRow])
 
   const displayRows = useMemo(() => cleanAdminDayRows(rows, { showAll }), [rows, showAll])
   const present = rows.filter(r => r.status === 'Present').length
@@ -54,6 +64,60 @@ export default function AdminAttendance() {
   const hiddenCount = rows.length - displayRows.length
 
   const formatTime = (iso) => formatLocalTime(iso)
+
+  const openEdit = (row) => {
+    setEditRow(row)
+    setEditIn(isoToHm(row.punch_in))
+    setEditOut(isoToHm(row.punch_out))
+  }
+
+  const closeEdit = () => {
+    if (saving) return
+    setEditRow(null)
+    setEditIn('')
+    setEditOut('')
+  }
+
+  const saveEdit = async ({ clearIn = false, clearOut = false } = {}) => {
+    if (!editRow) return
+    const payload = { emp_id: editRow.id, date }
+    const hadIn = Boolean(editRow.punch_in)
+    const hadOut = Boolean(editRow.punch_out)
+
+    if (clearIn) {
+      payload.clear_in = true
+    } else if (editIn) {
+      payload.punch_in = editIn
+    } else if (hadIn) {
+      payload.clear_in = true
+    }
+
+    if (clearOut) {
+      payload.clear_out = true
+    } else if (editOut) {
+      payload.punch_out = editOut
+    } else if (hadOut) {
+      payload.clear_out = true
+    }
+
+    if (!payload.clear_in && payload.punch_in == null && !payload.clear_out && payload.punch_out == null) {
+      toast('Set an IN or OUT time first', 'error')
+      return
+    }
+
+    setSaving(true)
+    try {
+      await api.adminSetDayAttendance(payload)
+      toast('Attendance updated', 'success')
+      setEditRow(null)
+      setEditIn('')
+      setEditOut('')
+      await load()
+    } catch (e) {
+      toast(e.message || 'Failed to save', 'error')
+    }
+    setSaving(false)
+  }
 
   return (
     <div className="screen-content fade-in">
@@ -161,7 +225,7 @@ export default function AdminAttendance() {
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              Showing {displayRows.length} of {rows.length} · first in / last out
+              Showing {displayRows.length} of {rows.length} · first in / last out · tap Edit to change
             </p>
             <button
               type="button"
@@ -185,8 +249,22 @@ export default function AdminAttendance() {
                       {row.punch_source === 'scanner' && (
                         <span style={{ marginLeft: 6, color: 'var(--accent)', fontWeight: 600 }}>· Scanner</span>
                       )}
+                      {row.punch_source === 'admin' && (
+                        <span style={{ marginLeft: 6, color: '#6FA8FF', fontWeight: 600 }}>· Manual</span>
+                      )}
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => openEdit(row)}
+                    style={{
+                      fontSize: 12, fontWeight: 700, color: 'var(--accent)',
+                      background: 'var(--accent)22', padding: '6px 10px', borderRadius: 6,
+                      border: 'none', cursor: 'pointer',
+                    }}
+                  >
+                    Edit
+                  </button>
                   <span style={{
                     fontSize: 11, fontWeight: 700, color: statusColor,
                     background: `${statusColor}22`, padding: '3px 8px', borderRadius: 4
@@ -238,6 +316,88 @@ export default function AdminAttendance() {
               </div>
             )
           })}
+        </div>
+      )}
+
+      {editRow && (
+        <div className="modal-overlay" onClick={closeEdit}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-handle" />
+            <h2 className="modal-title">Edit punches</h2>
+            <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 16 }}>
+              {editRow.name} · {format(parseISO(date), 'd MMM yyyy')}
+            </p>
+            <p style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 14 }}>
+              Saving replaces that day’s IN and/or OUT with your times (marked Manual).
+            </p>
+
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 6 }}>Punch in</label>
+            <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+              <input
+                type="time"
+                className="input-field"
+                value={editIn}
+                onChange={(e) => setEditIn(e.target.value)}
+                style={{ flex: 1, colorScheme: 'dark' }}
+              />
+              <button
+                type="button"
+                disabled={saving || !editIn}
+                onClick={() => setEditIn('')}
+                style={{
+                  padding: '0 12px', fontSize: 12, fontWeight: 600,
+                  color: 'var(--accent-red)', background: 'transparent',
+                  border: '1px solid var(--border)', borderRadius: 8, cursor: 'pointer',
+                }}
+              >
+                Clear
+              </button>
+            </div>
+
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 6 }}>Punch out</label>
+            <div style={{ display: 'flex', gap: 8, marginBottom: 20 }}>
+              <input
+                type="time"
+                className="input-field"
+                value={editOut}
+                onChange={(e) => setEditOut(e.target.value)}
+                style={{ flex: 1, colorScheme: 'dark' }}
+              />
+              <button
+                type="button"
+                disabled={saving || !editOut}
+                onClick={() => setEditOut('')}
+                style={{
+                  padding: '0 12px', fontSize: 12, fontWeight: 600,
+                  color: 'var(--accent-red)', background: 'transparent',
+                  border: '1px solid var(--border)', borderRadius: 8, cursor: 'pointer',
+                }}
+              >
+                Clear
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={closeEdit}
+                disabled={saving}
+                style={{ flex: 1 }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => saveEdit()}
+                disabled={saving}
+                style={{ flex: 1 }}
+              >
+                {saving ? 'Saving…' : 'Save'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

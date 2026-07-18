@@ -142,22 +142,32 @@ class _MapState:
         self.db.close()
 
 
-def _open_raw_rows() -> list[dict]:
-    import gspread
+def _open_raw_rows(*, fresh: bool = False) -> list[dict]:
+    """Read Raw_Attendance. Use fresh=True after iclock ingest so new rows are visible."""
+    from models.sheets import _get_cached_records, _invalidate_sheet_cache, get_spreadsheet
 
-    ss = get_spreadsheet()
+    if fresh:
+        _invalidate_sheet_cache(RAW_TAB)
     try:
-        ws = ss.worksheet(RAW_TAB)
-    except gspread.WorksheetNotFound:
-        return []
-    return [dict(r) for r in ws.get_all_records()]
+        return [dict(r) for r in _get_cached_records(RAW_TAB)]
+    except Exception:
+        import gspread
+
+        ss = get_spreadsheet()
+        try:
+            ws = ss.worksheet(RAW_TAB)
+        except gspread.WorksheetNotFound:
+            return []
+        return [dict(r) for r in ws.get_all_records()]
 
 
-def map_pending_raw_to_attendance(*, limit: int = 500) -> dict[str, Any]:
+def map_pending_raw_to_attendance(*, limit: int = 500, fresh_raw: bool = False) -> dict[str, Any]:
     """
     Map unmatched Raw_Attendance rows into monthly attendance_YYYY-MM tabs.
     Dedupes same-second punches. Display uses first-in / last-out.
     """
+    import time as _time
+
     employees = EmployeeSheet.all()
     pin_map = _load_pin_map()
     pin_map_dirty = False
@@ -168,12 +178,29 @@ def map_pending_raw_to_attendance(*, limit: int = 500) -> dict[str, Any]:
     skipped = 0
     unmatched = 0
     newly_mapped: list[str] = []
+    quota_error = None
 
     # Cache month rows in memory while mapping
     month_cache: dict[str, list[dict]] = {}
 
     try:
-        raw_rows = _open_raw_rows()
+        try:
+            raw_rows = _open_raw_rows(fresh=fresh_raw)
+        except Exception as exc:
+            msg = str(exc)
+            if "429" in msg or "Quota" in msg:
+                return {
+                    "written": 0,
+                    "skipped": 0,
+                    "unmatched": 0,
+                    "mapped_marked": 0,
+                    "pin_map_size": len(pin_map),
+                    "quota_blocked": True,
+                    "error": msg[:200],
+                    "at": now_iso({}),
+                }
+            raise
+
         # Oldest first for correct in/out sequencing
         ordered = sorted(
             raw_rows,
@@ -183,11 +210,27 @@ def map_pending_raw_to_attendance(*, limit: int = 500) -> dict[str, Any]:
             # Prefer recent unmapped — still process chronologically within window
             ordered = ordered[-limit:]
 
+        pending = []
         for raw in ordered:
             rid = str(raw.get("Record_ID") or "").strip()
             if not rid or state.is_mapped(rid):
                 continue
+            pending.append(raw)
 
+        # Nothing new — avoid month sheet reads
+        if not pending:
+            return {
+                "written": 0,
+                "skipped": 0,
+                "unmatched": 0,
+                "mapped_marked": 0,
+                "pin_map_size": len(pin_map),
+                "pending": 0,
+                "at": now_iso({}),
+            }
+
+        for raw in pending:
+            rid = str(raw.get("Record_ID") or "").strip()
             pin = str(raw.get("Employee_ID") or "").strip()
             name = str(raw.get("Employee_Name") or "").strip()
             iso = _to_iso(str(raw.get("Punch_Timestamp") or "").strip())
@@ -214,7 +257,14 @@ def map_pending_raw_to_attendance(*, limit: int = 500) -> dict[str, Any]:
 
             tab = attendance_month_tab(year, month)
             if tab not in month_cache:
-                month_cache[tab] = list(AttendanceSheet.for_month(year, month))
+                try:
+                    month_cache[tab] = list(AttendanceSheet.for_month(year, month))
+                except Exception as exc:
+                    msg = str(exc)
+                    if "429" in msg or "Quota" in msg:
+                        quota_error = msg[:200]
+                        break
+                    raise
             live = month_cache[tab]
 
             # Same-second duplicate → mark mapped, do not write again
@@ -246,23 +296,36 @@ def map_pending_raw_to_attendance(*, limit: int = 500) -> dict[str, Any]:
             if raw_inout in ("in", "out"):
                 punch_type = raw_inout
 
-            rec = AttendanceSheet.add(
-                emp_id=emp_id,
-                emp_name=str(emp.get("name") or name or pin),
-                punch_type=punch_type,
-                timestamp=iso,
-                lat=lat,
-                lng=lng,
-                status="scanner",
-                distance=0,
-            )
+            try:
+                rec = AttendanceSheet.add(
+                    emp_id=emp_id,
+                    emp_name=str(emp.get("name") or name or pin),
+                    punch_type=punch_type,
+                    timestamp=iso,
+                    lat=lat,
+                    lng=lng,
+                    status="scanner",
+                    distance=0,
+                )
+            except Exception as exc:
+                msg = str(exc)
+                if "429" in msg or "Quota" in msg:
+                    quota_error = msg[:200]
+                    break
+                raise
             live.append(rec)
             newly_mapped.append(rid)
             written += 1
+            # Small pause every few writes to ease Sheets write quota
+            if written % 10 == 0:
+                _time.sleep(1.2)
 
         state.mark_mapped(newly_mapped)
         if pin_map_dirty:
-            _save_pin_map(pin_map)
+            try:
+                _save_pin_map(pin_map)
+            except Exception:
+                pass
 
         # Invalidate only tabs we touched (full clear blows Sheets read quota).
         try:
@@ -270,16 +333,22 @@ def map_pending_raw_to_attendance(*, limit: int = 500) -> dict[str, Any]:
 
             for tab in month_cache:
                 _invalidate_sheet_cache(tab)
+            _invalidate_sheet_cache(RAW_TAB)
         except Exception:
             pass
 
-        return {
+        result = {
             "written": written,
             "skipped": skipped,
             "unmatched": unmatched,
             "mapped_marked": len(newly_mapped),
             "pin_map_size": len(pin_map),
+            "pending_seen": len(pending),
             "at": now_iso({}),
         }
+        if quota_error:
+            result["quota_blocked"] = True
+            result["error"] = quota_error
+        return result
     finally:
         state.close()

@@ -11,6 +11,11 @@ frontend/.env.local
 bridge/aiface_web_sheets/.env
 bridge/aiface_web_sheets/*.db
 bridge/aiface_web_api_ref/
+bridge/aiface_web_sheets/vps_tunnel_watchdog_ed25519
+bridge/aiface_web_sheets/vps_tunnel_watchdog_ed25519.pub
+bridge/aiface_web_sheets/.tunnel_url_state
+bridge/aiface_web_sheets/nssm/
+bridge/aiface_web_sheets/tunnel_watchdog_service.*.log
 
 # Python
 backend/.venv/
@@ -33,4 +38,12 @@ backend/generated_reports/
 Thumbs.db
 .idea/
 .vscode/
+.cursor/
 *.log
+
+# Local bridge runtime / diagnostics
+bridge/aiface_web_sheets/sync_log.txt
+bridge/aiface_web_sheets/tunnel_log.txt
+bridge/aiface_web_sheets/cf_run.err
+bridge/aiface_web_sheets/cf_run.out
+bridge/aiface_web_sheets/diag_*.txt

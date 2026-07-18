@@ -2,12 +2,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import List, Optional
 from datetime import date
+import logging
 
 from models.sheets import LeaveSheet
 from utils.auth import get_current_user
 from utils.leave_utils import normalize_leave_dates
+from utils.waha_client import notify_admins_leave_request
 
 router = APIRouter()
+logger = logging.getLogger("uvicorn.error")
 
 
 class LeaveApplyRequest(BaseModel):
@@ -48,4 +51,12 @@ def apply_leave(body: LeaveApplyRequest, current_user: dict = Depends(get_curren
         dates=dates,
         reason=(body.reason or "").strip(),
     )
-    return {"success": True, "leave": record}
+
+    wa_notify = {"sent": [], "failed": []}
+    try:
+        wa_notify = notify_admins_leave_request(record)
+    except Exception as exc:
+        logger.exception("WhatsApp leave notify failed: %s", exc)
+        wa_notify = {"sent": [], "failed": ["error"], "error": str(exc)}
+
+    return {"success": True, "leave": record, "whatsapp": wa_notify}
